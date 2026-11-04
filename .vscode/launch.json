@@ -20,5 +20,19 @@
             "subProcess": true,
             "justMyCode": false
         },
+        {
+            "name": "Debug Gait GUI",
+            "type": "debugpy",
+            "request": "launch",
+            "cwd": "${workspaceFolder}",
+            "program": "gait_main.py",
+            "env": {
+                "PYTHONPATH": "${workspaceFolder}",
+                "PYSIOVIZ_BASE_PATH": "C:/Users/maxim/Desktop/prebeta/manual/raw/trial_0"
+            },
+            "console": "integratedTerminal",
+            "subProcess": true,
+            "justMyCode": false
+        },
     ]
 }

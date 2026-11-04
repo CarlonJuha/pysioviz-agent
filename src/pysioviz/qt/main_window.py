@@ -176,7 +176,7 @@ class PysiovizMainWindow(QtWidgets.QMainWindow):
         self.splitDockWidget(self.ego_video_dock, self.pose_3d_dock, QtCore.Qt.Orientation.Vertical)
 
         # 5. Annotation Timeline Dock (Bottom Area - Full Width)
-        self.timeline_dock = AnnotationTimelineDock(self.playback_engine, self)
+        self.timeline_dock = self._create_timeline_dock()
         self.addDockWidget(QtCore.Qt.DockWidgetArea.BottomDockWidgetArea, self.timeline_dock)
 
         # 6. Sensor Modalities Dock (Tabified with Timeline, hidden by default)
@@ -186,14 +186,20 @@ class PysiovizMainWindow(QtWidgets.QMainWindow):
         self.timeline_dock.raise_()
         self.sensor_plots_dock.hide()
 
-        # Connect Notes Editor <-> Annotation Timeline bi-directional synchronization
-        self.notes_dock.note_added.connect(self.timeline_dock.add_or_update_note)
-        self.notes_dock.note_updated.connect(self.timeline_dock.add_or_update_note)
-        self.notes_dock.note_deleted.connect(self.timeline_dock.remove_note)
-        self.notes_dock.notes_loaded.connect(self.timeline_dock.set_notes)
-        self.notes_dock.note_selected.connect(self.timeline_dock.select_note)
-        self.timeline_dock.note_timing_changed.connect(self.notes_dock.update_note_timing)
-        self.timeline_dock.note_selected.connect(self.notes_dock.select_note_by_id)
+        # Connect Notes Editor <-> Annotation Timeline bi-directional synchronization (only for timelines with notes support)
+        if hasattr(self.timeline_dock, 'add_or_update_note'):
+            self.notes_dock.note_added.connect(self.timeline_dock.add_or_update_note)
+            self.notes_dock.note_updated.connect(self.timeline_dock.add_or_update_note)
+            self.notes_dock.note_deleted.connect(self.timeline_dock.remove_note)
+            self.notes_dock.notes_loaded.connect(self.timeline_dock.set_notes)
+            self.notes_dock.note_selected.connect(self.timeline_dock.select_note)
+            self.timeline_dock.note_timing_changed.connect(self.notes_dock.update_note_timing)
+            self.timeline_dock.note_selected.connect(self.notes_dock.select_note_by_id)
+
+    def _create_timeline_dock(self) -> QtWidgets.QDockWidget:
+        """Bottom annotation dock. Subclasses override this to swap the annotation mode.
+        The returned dock must provide `_on_save_hdf5` and `_on_load_hdf5`."""
+        return AnnotationTimelineDock(self.playback_engine, self)
 
     def _create_menus_and_toolbars(self):
         menubar = self.menuBar()

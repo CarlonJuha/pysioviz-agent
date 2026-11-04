@@ -43,6 +43,24 @@ Videos are decoded at 720 px height by default. Pass `--video-height 480` for sm
 uv run -m pysioviz --base-path <session dir> --video-height 1080 --hwaccel d3d11va
 ```
 
+### PysioViz-Gait
+A second tool dedicated to gait event annotation. It reuses all PysioViz viewers, but replaces activity segmentation masks with point events: heel strike (HS) and toe off (TO), on separate Left and Right foot tracks.
+
+```bash
+uv run pysioviz-gait --base-path <session dir>
+# or, from the repository root
+uv run python gait_main.py --base-path <session dir>
+```
+
+| Action | Hotkey |
+| --- | --- |
+| Add Left HS / TO at scrubber | `Q` / `W` |
+| Add Right HS / TO at scrubber | `O` / `P` |
+| Jump to previous / next event | `[` / `]` |
+| Delete selected event | `Delete` (with the timeline focused) |
+
+Click an event to select it, double-click to unlock dragging; dragged events snap to the scrubber. Events are saved (`Ctrl+S`) to an HDF5 `gait_events` dataset with fields `event` (`heel_strike` / `toe_off`), `side` (`left` / `right`), `toa_s` (absolute time of arrival) and `rel_s` (seconds since session start).
+
 ### FFmpeg
 To process video files, you will have to install [FFmpeg](https://ffmpeg.org/).
 

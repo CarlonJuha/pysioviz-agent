@@ -1,0 +1,49 @@
+"""
+PysioViz-Gait entry point: `pysioviz-gait --base-path <session dir>`.
+"""
+
+import argparse
+import os
+import sys
+
+from PyQt6 import QtCore, QtGui, QtWidgets
+
+from pysioviz.qt.gait_main_window import GaitMainWindow
+
+
+def main():
+    parser = argparse.ArgumentParser(description='PysioViz-Gait - Gait Event Annotation Environment')
+    parser.add_argument(
+        '--base-path',
+        '-p',
+        type=str,
+        default=os.environ.get('PYSIOVIZ_BASE_PATH', ''),
+        help='Path to multimodal recording session directory (containing HDF5 and MKV files)',
+    )
+    parser.add_argument(
+        '--hwaccel',
+        type=str,
+        default=None,
+        help='FFmpeg hardware decoder (e.g. d3d11va, d3d12va, dxva2, cuda, qsv) or "none" for software. '
+        'Overrides the PYSIOVIZ_HWACCEL environment variable.',
+    )
+    args = parser.parse_args()
+    if args.hwaccel is not None:
+        os.environ['PYSIOVIZ_HWACCEL'] = args.hwaccel
+
+    QtCore.QCoreApplication.setAttribute(QtCore.Qt.ApplicationAttribute.AA_ShareOpenGLContexts)
+
+    app = QtWidgets.QApplication(sys.argv)
+    app.setApplicationName('PysioViz-Gait - HERMES')
+    app.setOrganizationName('KU Leuven eMedia Lab')
+    app.setFont(QtGui.QFont('Segoe UI', 10))
+
+    session_path = args.base_path if args.base_path and os.path.isdir(args.base_path) else None
+    window = GaitMainWindow(session_path=session_path)
+    window.show()
+
+    sys.exit(app.exec())
+
+
+if __name__ == '__main__':
+    main()
