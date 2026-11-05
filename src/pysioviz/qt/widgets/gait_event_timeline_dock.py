@@ -110,7 +110,13 @@ class GaitEventMarkerItem(pg.InfiniteLine):
     def set_side(self, side: str):
         """Move the marker to the other foot's track."""
         self.side = side
+        self.prepareGeometryChange()
         self._apply_side_span()
+        # pyqtgraph's setSpan only repaints: the line keeps drawing inside its cached bounding
+        # rect (only reset on view changes), and the label is placed along that rect too
+        self._boundingRect = None
+        if self.label is not None:
+            self.label.updatePosition()
         self.update()
 
     def set_event_type(self, event_type: str):
