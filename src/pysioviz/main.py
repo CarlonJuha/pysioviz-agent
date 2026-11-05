@@ -123,7 +123,17 @@ def main(argv: list[str] | None = None):
         default=None,
         help='Optional FFmpeg hardware acceleration backend for video decoding (default: software decoding)',
     )
+    parser.add_argument(
+        '--video-height',
+        type=str,
+        default=None,
+        help='Height in pixels that videos are decoded at (default 720; e.g. 480, 1080), or "native" '
+        'for the recording resolution. Higher is sharper but uses more CPU/GPU and memory. '
+        'Overrides the PYSIOVIZ_VIDEO_HEIGHT environment variable.',
+    )
     args = parser.parse_args(argv)
+    if args.video_height is not None:
+        os.environ['PYSIOVIZ_VIDEO_HEIGHT'] = args.video_height
 
     # Native Qt PysiovizMainWindow Desktop App
     # Enable High DPI scaling
