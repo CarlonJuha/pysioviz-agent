@@ -44,7 +44,7 @@ uv run -m pysioviz --base-path <session dir> --video-height 1080 --hwaccel d3d11
 ```
 
 ### PysioViz-Gait
-A second tool dedicated to gait event annotation. It reuses all PysioViz viewers, but replaces activity segmentation masks with point events: heel strike (HS) and toe off (TO), on separate Left and Right foot tracks.
+A second tool dedicated to gait event annotation. It reuses the PysioViz viewers, but replaces activity segmentation masks with point events: terminal contact (TC, toe off) and initial contact (IC, heel strike), on separate Left and Right foot tracks. The first-person feed is replaced by Left / Right IMU traces (Xsens motion trackers from `mvn-analyze.hdf5`) showing 5 s before and after the current time, with a selectable segment (foot, lower leg, upper leg) and signal (gyroscope, acceleration, free acceleration). Annotated TC / IC events are overlaid on the IMU plot of the matching side, so they can be aligned with signal features.
 
 ```bash
 uv run pysioviz-gait --base-path <session dir>
@@ -54,12 +54,18 @@ uv run python gait_main.py --base-path <session dir>
 
 | Action | Hotkey |
 | --- | --- |
-| Add Left HS / TO at scrubber | `Q` / `W` |
-| Add Right HS / TO at scrubber | `O` / `P` |
+| Add Left TC / IC at scrubber | `W` / `E` |
+| Add Right TC / IC at scrubber | `S` / `D` |
 | Jump to previous / next event | `[` / `]` |
 | Delete selected event | `Delete` (with the timeline focused) |
+| Previous / next activity | `Ctrl+Left` / `Ctrl+Right` |
+| Load activity annotations | `Ctrl+Shift+L` |
 
-Click an event to select it, double-click to unlock dragging; dragged events snap to the scrubber. Events are saved (`Ctrl+S`) to an HDF5 `gait_events` dataset with fields `event` (`heel_strike` / `toe_off`), `side` (`left` / `right`), `toa_s` (absolute time of arrival) and `rel_s` (seconds since session start).
+When a session is opened, `annotations_tasks.hdf5` (or `annotations.hdf5`) and `gait_events.hdf5` in the session folder are loaded automatically, and Save defaults to that `gait_events.hdf5`. Activity annotations saved by the standard tool can also be loaded manually. They are drawn as read-only bands, and Prev / Next Activity steps the playhead from activity to activity (optionally only one label, e.g. Walking), zooming the timeline to each one. **Settings → Crop Timeline to Activity Annotations** limits playback (and therefore all loaded data) to the first activity start − 10 s through the last activity end + 10 s; the choice is remembered between runs. Saved `rel_s` values stay relative to the full recording start.
+
+**Settings → Autosave Gait Events** (on by default) saves changed events every 5 min to the session's `gait_events.hdf5`, and again when the window is closed; the interval (1–30 min) is set under **Settings → Autosave Interval**.
+
+Click an event to select it, double-click to unlock dragging; dragged events snap to the scrubber. Right-click an event to move it to the other foot's track, change it between TC and IC, or delete it. Events are saved (`Ctrl+S`) to an HDF5 `gait_events` dataset with fields `event` (`terminal_contact` / `initial_contact`; files with the older `toe_off` / `heel_strike` names still load), `side` (`left` / `right`), `toa_s` (absolute time of arrival) and `rel_s` (seconds since session start).
 
 ### FFmpeg
 To process video files, you will have to install [FFmpeg](https://ffmpeg.org/).

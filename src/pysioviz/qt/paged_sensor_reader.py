@@ -4,7 +4,7 @@ Reads sensor measurements in temporal pages (e.g., 10-minute blocks) instead of 
 multi-gigabyte datasets entirely into RAM.
 """
 
-from typing import Dict, List, Tuple
+from typing import Dict, List, Optional, Tuple
 import numpy as np
 import h5py
 
@@ -20,13 +20,17 @@ class PagedSensorReader:
         toa_dataset_path: str,
         page_duration_s: float = 600.0,  # 10 minutes default page
         margin_s: float = 60.0,
+        segment_index: Optional[int] = None,
     ):
+        """`segment_index` selects one entry along axis 1 of a (samples, segments, channels)
+        dataset, e.g. one Xsens tracker out of (N, 7, 3) gyroscope data."""
         self.hdf5_path = hdf5_path
         self.channel_name = channel_name
         self.value_dataset_path = value_dataset_path
         self.toa_dataset_path = toa_dataset_path
         self.page_duration_s = float(page_duration_s)
         self.margin_s = float(margin_s)
+        self.segment_index = segment_index
 
         # Dataset metadata (retrieved lazily without loading full arrays)
         self.total_samples: int = 0
@@ -55,7 +59,9 @@ class PagedSensorReader:
 
                 self.total_samples = toa_ds.shape[0]
                 self.shape = val_ds.shape
-                if len(val_ds.shape) > 1:
+                if self.segment_index is not None and len(val_ds.shape) == 3:
+                    self.num_channels = val_ds.shape[2]
+                elif len(val_ds.shape) > 1:
                     self.num_channels = val_ds.shape[1]
                 else:
                     self.num_channels = 1
@@ -92,7 +98,10 @@ class PagedSensorReader:
 
                 if start_idx < end_idx:
                     self._page_toas = np.asarray(toa_ds[start_idx:end_idx]).ravel().astype(np.float64)
-                    vals = np.asarray(val_ds[start_idx:end_idx])
+                    if self.segment_index is not None and val_ds.ndim == 3:
+                        vals = np.asarray(val_ds[start_idx:end_idx, self.segment_index, :])
+                    else:
+                        vals = np.asarray(val_ds[start_idx:end_idx])
                     if vals.ndim == 1:
                         self._page_values = vals[:, np.newaxis].astype(np.float32)
                     else:

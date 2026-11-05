@@ -161,8 +161,12 @@ class PysiovizMainWindow(QtWidgets.QMainWindow):
         self.addDockWidget(QtCore.Qt.DockWidgetArea.TopDockWidgetArea, self.video_grid_dock)
 
         # 3. Egocentric Glasses Feed Dock (Top Right - Upper)
-        self.ego_video_dock = EgocentricVideoDock(self.playback_engine, self, hwaccel=self.hwaccel)
-        self.addDockWidget(QtCore.Qt.DockWidgetArea.TopDockWidgetArea, self.ego_video_dock)
+        #    Subclasses may put a different dock in this slot (see _create_right_top_dock).
+        self.right_top_dock = self._create_right_top_dock()
+        self.ego_video_dock: Optional[EgocentricVideoDock] = (
+            self.right_top_dock if isinstance(self.right_top_dock, EgocentricVideoDock) else None
+        )
+        self.addDockWidget(QtCore.Qt.DockWidgetArea.TopDockWidgetArea, self.right_top_dock)
 
         # 4. 3D Kinematic Pose Skeleton Dock (Top Right - Lower)
         self.pose_3d_dock = Pose3DDock(self.playback_engine, self)
@@ -170,10 +174,10 @@ class PysiovizMainWindow(QtWidgets.QMainWindow):
 
         # Split top area horizontally: Notes | Video Grid | Ego Video
         self.splitDockWidget(self.notes_dock, self.video_grid_dock, QtCore.Qt.Orientation.Horizontal)
-        self.splitDockWidget(self.video_grid_dock, self.ego_video_dock, QtCore.Qt.Orientation.Horizontal)
+        self.splitDockWidget(self.video_grid_dock, self.right_top_dock, QtCore.Qt.Orientation.Horizontal)
 
         # Split right column vertically: Ego Video above 3D Pose
-        self.splitDockWidget(self.ego_video_dock, self.pose_3d_dock, QtCore.Qt.Orientation.Vertical)
+        self.splitDockWidget(self.right_top_dock, self.pose_3d_dock, QtCore.Qt.Orientation.Vertical)
 
         # 5. Annotation Timeline Dock (Bottom Area - Full Width)
         self.timeline_dock = self._create_timeline_dock()
@@ -195,6 +199,11 @@ class PysiovizMainWindow(QtWidgets.QMainWindow):
             self.notes_dock.note_selected.connect(self.timeline_dock.select_note)
             self.timeline_dock.note_timing_changed.connect(self.notes_dock.update_note_timing)
             self.timeline_dock.note_selected.connect(self.notes_dock.select_note_by_id)
+
+    def _create_right_top_dock(self) -> QtWidgets.QDockWidget:
+        """Dock above the 3D pose in the right column. Subclasses override this to replace
+        the first-person feed."""
+        return EgocentricVideoDock(self.playback_engine, self, hwaccel=self.hwaccel)
 
     def _create_timeline_dock(self) -> QtWidgets.QDockWidget:
         """Bottom annotation dock. Subclasses override this to swap the annotation mode.
@@ -253,7 +262,7 @@ class PysiovizMainWindow(QtWidgets.QMainWindow):
         # View Menu
         view_menu = menubar.addMenu('&View')
         view_menu.addAction(self.video_grid_dock.toggleViewAction())
-        view_menu.addAction(self.ego_video_dock.toggleViewAction())
+        view_menu.addAction(self.right_top_dock.toggleViewAction())
         view_menu.addAction(self.pose_3d_dock.toggleViewAction())
         view_menu.addAction(self.sensor_plots_dock.toggleViewAction())
         view_menu.addAction(self.timeline_dock.toggleViewAction())
@@ -390,7 +399,7 @@ class PysiovizMainWindow(QtWidgets.QMainWindow):
         w_grid = int(total_w * 0.56)
         w_right = total_w - w_notes - w_grid
         self.resizeDocks(
-            [self.notes_dock, self.video_grid_dock, self.ego_video_dock],
+            [self.notes_dock, self.video_grid_dock, self.right_top_dock],
             [w_notes, w_grid, w_right],
             QtCore.Qt.Orientation.Horizontal,
         )
@@ -399,7 +408,7 @@ class PysiovizMainWindow(QtWidgets.QMainWindow):
         h_ego = int(h_top * 0.48)
         h_pose = h_top - h_ego
         self.resizeDocks(
-            [self.ego_video_dock, self.pose_3d_dock],
+            [self.right_top_dock, self.pose_3d_dock],
             [h_ego, h_pose],
             QtCore.Qt.Orientation.Vertical,
         )
@@ -413,7 +422,7 @@ class PysiovizMainWindow(QtWidgets.QMainWindow):
         for dock in [
             self.notes_dock,
             self.video_grid_dock,
-            self.ego_video_dock,
+            self.right_top_dock,
             self.pose_3d_dock,
             self.timeline_dock,
         ]:
@@ -595,7 +604,7 @@ class PysiovizMainWindow(QtWidgets.QMainWindow):
         if not glasses_h5.exists():
             glasses_h5 = path / 'glasses.hdf5'
 
-        if glasses_video.exists() and glasses_h5.exists():
+        if self.ego_video_dock is not None and glasses_video.exists() and glasses_h5.exists():
             try:
                 with h5py.File(glasses_h5, 'r') as f:
                     if 'glasses/ego/toa_s' in f:
@@ -800,7 +809,7 @@ class PysiovizMainWindow(QtWidgets.QMainWindow):
         self.playback_engine.pause()
         if hasattr(self, 'video_grid_dock'):
             self.video_grid_dock.stop_all()
-        if hasattr(self, 'ego_video_dock'):
+        if getattr(self, 'ego_video_dock', None) is not None:
             self.ego_video_dock.stop_all()
         if hasattr(self, 'pose_3d_dock'):
             self.pose_3d_dock.stop_all()

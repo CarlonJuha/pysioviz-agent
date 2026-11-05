@@ -1,6 +1,6 @@
 """
 Gait Event Timeline Dock Widget.
-Point-event timeline for gait annotation: heel strike and toe off events on
+Point-event timeline for gait annotation: terminal contact and initial contact events on
 separate Left / Right foot tracks. No activity segmentation masks.
 
 Interaction:
@@ -8,9 +8,12 @@ Interaction:
 - Single-click an event to select it, double-click to unlock dragging.
 - Dragged events snap magnetically to the scrubber line.
 - Delete / Backspace (or the Delete button) removes the selected event.
+- Activity annotations (HDF5 from the standard PysioViz tool) can be loaded as read-only
+  background bands; Prev / Next jumps the playhead (and zoom) from activity to activity.
 """
 
 from dataclasses import dataclass
+import os
 import time
 from typing import Dict, List, Optional, Tuple
 import numpy as np
@@ -21,6 +24,8 @@ import pyqtgraph as pg
 
 from pysioviz.qt.playback_engine import PlaybackEngine
 from pysioviz.qt.time_axis_item import RelativeTimeAxisItem
+from pysioviz.qt.widgets.timeline_follow import ScrubberEdgeFollower
+from pysioviz.qt.widgets.annotation_timeline_dock import COLOR_PALETTE, DEFAULT_ACTIVITIES
 from pysioviz.utils.time_utils import format_relative_time
 
 
@@ -33,21 +38,33 @@ SIDES: Dict[str, Tuple[int, str]] = {
     'right': (0, 'Right'),
 }
 
-# Gait event types: key -> (short label, long name, color, pen style)
+# Gait event types: key -> (short label, long name, color, pen style).
+# Ordered as they occur within a step (terminal contact, then initial contact); buttons follow this order.
 EVENT_TYPES: Dict[str, Tuple[str, str, str, QtCore.Qt.PenStyle]] = {
-    'heel_strike': ('HS', 'Heel Strike', '#4ade80', QtCore.Qt.PenStyle.SolidLine),
-    'toe_off': ('TO', 'Toe Off', '#f87171', QtCore.Qt.PenStyle.DashLine),
+    'terminal_contact': ('TC', 'Terminal Contact', '#f87171', QtCore.Qt.PenStyle.DashLine),
+    'initial_contact': ('IC', 'Initial Contact', '#4ade80', QtCore.Qt.PenStyle.SolidLine),
+}
+
+# Event names written by earlier versions (heel strike / toe off), mapped on load
+LEGACY_EVENT_NAMES: Dict[str, str] = {
+    'heel_strike': 'initial_contact',
+    'toe_off': 'terminal_contact',
 }
 
 # Default hotkeys used by the gait main window: (side, event type) -> key sequence
 EVENT_HOTKEYS: Dict[Tuple[str, str], str] = {
-    ('left', 'heel_strike'): 'Q',
-    ('left', 'toe_off'): 'W',
-    ('right', 'heel_strike'): 'O',
-    ('right', 'toe_off'): 'P',
+    ('left', 'terminal_contact'): 'W',
+    ('left', 'initial_contact'): 'E',
+    ('right', 'terminal_contact'): 'S',
+    ('right', 'initial_contact'): 'D',
 }
 
-_IDLE_BANNER = 'Add events at the scrubber (Q/W = Left HS/TO, O/P = Right HS/TO). Double-click an event to drag it.'
+# Seconds of context shown on each side when zooming to an activity
+ACTIVITY_ZOOM_PADDING_S: float = 1.0
+
+_ALL_ACTIVITIES = 'All activities'
+
+_IDLE_BANNER ='Add events at the scrubber (W/E = Left TC/IC, S/D = Right TC/IC). Double-click an event to drag it.'
 
 
 class GaitEventMarkerItem(pg.InfiniteLine):
@@ -57,6 +74,7 @@ class GaitEventMarkerItem(pg.InfiniteLine):
     """
 
     sigSelected = QtCore.pyqtSignal(object)
+    sigContextMenu = QtCore.pyqtSignal(object, object)  # (marker, global screen QPoint)
 
     def __init__(self, event_type: str, side: str, rel_s: float):
         short, _, color, style = EVENT_TYPES[event_type]
@@ -79,12 +97,32 @@ class GaitEventMarkerItem(pg.InfiniteLine):
                 'movable': False,
             },
         )
-        row = SIDES[side][0]
+        self._apply_side_span()
+        self.setZValue(5)
+
+    def _apply_side_span(self):
+        row = SIDES[self.side][0]
         # Y range is fixed to [-0.5, 1.5]; span is a fraction of the visible height from the bottom.
         # Each of the 2 tracks takes half the height: row 0 -> [0, 0.5], row 1 -> [0.5, 1].
         lo = row / 2.0
         self.setSpan(lo + 0.03, lo + 0.47)
-        self.setZValue(5)
+
+    def set_side(self, side: str):
+        """Move the marker to the other foot's track."""
+        self.side = side
+        self._apply_side_span()
+        self.update()
+
+    def set_event_type(self, event_type: str):
+        """Change the event type (TC / IC), updating color, style and label."""
+        short, _, color, style = EVENT_TYPES[event_type]
+        self.event_type = event_type
+        self._color = color
+        self._style = style
+        if self.label is not None:
+            self.label.setFormat(short)
+            self.label.setColor(color)
+        self._refresh()
 
     @property
     def rel_s(self) -> float:
@@ -122,6 +160,12 @@ class GaitEventMarkerItem(pg.InfiniteLine):
             else:
                 self.set_selected(True)
             self.sigSelected.emit(self)
+        elif ev.button() == QtCore.Qt.MouseButton.RightButton:
+            # Accepting keeps the plot's own context menu from opening over the marker
+            ev.accept()
+            self.set_selected(True)
+            self.sigSelected.emit(self)
+            self.sigContextMenu.emit(self, ev.screenPos().toPoint())
         else:
             super().mouseClickEvent(ev)
 
@@ -134,8 +178,30 @@ class GaitEvent:
     marker: Optional[GaitEventMarkerItem] = None
 
 
+@dataclass
+class ActivitySegment:
+    """Read-only activity interval loaded from an activity annotation HDF5 file."""
+
+    label: str
+    start_toa_s: float
+    end_toa_s: float
+    track: int = 0
+
+
+def _activity_color(label: str) -> str:
+    """Same label colors as the standard PysioViz annotation timeline."""
+    if label in DEFAULT_ACTIVITIES:
+        return COLOR_PALETTE[DEFAULT_ACTIVITIES.index(label) % len(COLOR_PALETTE)]
+    return COLOR_PALETTE[sum(map(ord, label)) % len(COLOR_PALETTE)]
+
+
 class GaitEventTimelineDock(QtWidgets.QDockWidget):
     """Bottom timeline dock for annotating gait events with playback controls."""
+
+    # Emitted whenever events are added, moved, deleted, cleared or loaded
+    events_changed = QtCore.pyqtSignal()
+    # Emitted after activity annotations are (re)loaded
+    activities_changed = QtCore.pyqtSignal()
 
     def __init__(
         self,
@@ -150,6 +216,18 @@ class GaitEventTimelineDock(QtWidgets.QDockWidget):
         self._events: List[GaitEvent] = []
         self._selected: Optional[GaitEventMarkerItem] = None
         self._is_dragging_scrubber = False
+
+        self._activities: List[ActivitySegment] = []
+        self._activity_items: list = []  # graphics items drawn for the activity bands
+        self._activities_source: str = ''
+        # Start of the full recording. Saved 'rel_s' values are relative to this, so they do not
+        # change when the timeline is cropped (the playback range start can then be later).
+        self.session_start_toa_s: Optional[float] = None
+        # Gait events file of the current session; the Save dialog defaults to it
+        self.events_file_path: Optional[str] = None
+        # True when events changed since they were last loaded or saved (drives autosave)
+        self.unsaved_changes: bool = False
+        self.events_changed.connect(self._mark_unsaved)
 
         self._build_ui()
 
@@ -228,6 +306,14 @@ class GaitEventTimelineDock(QtWidgets.QDockWidget):
         self.scrubber_line.sigDragged.connect(self._on_scrubber_dragged)
         self.scrubber_line.sigPositionChangeFinished.connect(self._on_scrubber_released)
         self.plot_widget.addItem(self.scrubber_line)
+        # Pans the zoomed timeline so the scrubber stays on screen (edge drag, playback)
+        self.scrubber_follower = ScrubberEdgeFollower(
+            self.plot_widget,
+            self.scrubber_line,
+            self.playback_engine,
+            on_scrub=lambda rel_s: self.playback_engine.scrub_to(self.playback_engine.min_toa_s + rel_s),
+            parent=self,
+        )
 
         self.plot_widget.scene().sigMouseClicked.connect(self._on_scene_clicked)
         layout.addWidget(self.plot_widget, stretch=1)
@@ -237,7 +323,48 @@ class GaitEventTimelineDock(QtWidgets.QDockWidget):
         self.selection_banner.setStyleSheet('color: #94a3b8; font-size: 10px; padding-left: 4px;')
         layout.addWidget(self.selection_banner)
 
-        # 3. Controls
+        # 3. Activity navigation row
+        activity_row = QtWidgets.QHBoxLayout()
+        activity_row.setContentsMargins(4, 0, 4, 0)
+        activity_row.setSpacing(6)
+
+        self.btn_load_activities = QtWidgets.QPushButton('📂 Activities')
+        self.btn_load_activities.setToolTip('Load activity annotations (HDF5 saved by the standard PysioViz tool)')
+        self.btn_load_activities.clicked.connect(self._on_load_activities_dialog)
+        activity_row.addWidget(self.btn_load_activities)
+
+        self.activity_filter_combo = QtWidgets.QComboBox()
+        self.activity_filter_combo.addItem(_ALL_ACTIVITIES)
+        self.activity_filter_combo.setToolTip('Only step through activities with this label')
+        self.activity_filter_combo.currentTextChanged.connect(lambda _: self._update_activity_display())
+        activity_row.addWidget(self.activity_filter_combo)
+
+        self.btn_prev_activity = QtWidgets.QPushButton('⏮ Prev Activity')
+        self.btn_prev_activity.setToolTip('Jump to the previous activity (Ctrl+Left)')
+        self.btn_prev_activity.clicked.connect(lambda: self.jump_to_adjacent_activity(-1))
+        activity_row.addWidget(self.btn_prev_activity)
+
+        self.btn_next_activity = QtWidgets.QPushButton('Next Activity ⏭')
+        self.btn_next_activity.setToolTip('Jump to the next activity (Ctrl+Right)')
+        self.btn_next_activity.clicked.connect(lambda: self.jump_to_adjacent_activity(1))
+        activity_row.addWidget(self.btn_next_activity)
+
+        self.zoom_activity_checkbox = QtWidgets.QCheckBox('Zoom to activity')
+        self.zoom_activity_checkbox.setChecked(True)
+        self.zoom_activity_checkbox.setStyleSheet('color: #94a3b8; font-size: 11px;')
+        activity_row.addWidget(self.zoom_activity_checkbox)
+
+        self.btn_zoom_full = QtWidgets.QPushButton('⤢ Full Timeline')
+        self.btn_zoom_full.setToolTip('Zoom out to the whole session')
+        self.btn_zoom_full.clicked.connect(self.zoom_full)
+        activity_row.addWidget(self.btn_zoom_full)
+
+        self.activity_label = QtWidgets.QLabel('No activity annotations loaded')
+        self.activity_label.setStyleSheet('color: #94a3b8; font-size: 11px; padding-left: 6px;')
+        activity_row.addWidget(self.activity_label, stretch=1)
+        layout.addLayout(activity_row)
+
+        # 4. Controls
         controls = QtWidgets.QHBoxLayout()
         controls.setContentsMargins(4, 2, 4, 2)
         controls.setSpacing(6)
@@ -301,11 +428,13 @@ class GaitEventTimelineDock(QtWidgets.QDockWidget):
         controls.addWidget(self.btn_save)
 
         self.btn_load = QtWidgets.QPushButton('📂 Load')
+        self.btn_load.setToolTip('Load gait events')
         self.btn_load.clicked.connect(self._on_load_hdf5)
         controls.addWidget(self.btn_load)
 
         layout.addLayout(controls)
         self.setWidget(container)
+        self._update_activity_display()
 
     def _style_play_button(self, is_playing: bool):
         bg, hover = ('#f59e0b', '#d97706') if is_playing else ('#0284c7', '#0369a1')
@@ -331,9 +460,11 @@ class GaitEventTimelineDock(QtWidgets.QDockWidget):
         marker.sigSelected.connect(self._on_marker_selected)
         marker.sigDragged.connect(self._on_marker_dragged)
         marker.sigPositionChangeFinished.connect(self._on_marker_moved)
+        marker.sigContextMenu.connect(self._on_marker_context_menu)
         self.plot_widget.addItem(marker)
         ev = GaitEvent(event_type=event_type, side=side, toa_s=float(toa_s), marker=marker)
         self._events.append(ev)
+        self.events_changed.emit()
         return ev
 
     def clear_events(self):
@@ -342,6 +473,11 @@ class GaitEventTimelineDock(QtWidgets.QDockWidget):
                 self.plot_widget.removeItem(ev.marker)
         self._events.clear()
         self._deselect()
+        self.events_changed.emit()
+
+    def events_in_range(self, start_toa_s: float, end_toa_s: float) -> List[GaitEvent]:
+        """Events with start_toa_s <= toa_s <= end_toa_s."""
+        return [ev for ev in self._events if start_toa_s <= ev.toa_s <= end_toa_s]
 
     def jump_to_adjacent_event(self, direction: int):
         """Move the scrubber to the previous (direction < 0) or next (> 0) gait event."""
@@ -355,6 +491,155 @@ class GaitEventTimelineDock(QtWidgets.QDockWidget):
         if target is not None:
             self.playback_engine.pause()
             self.playback_engine.set_time(target)
+
+    # ------------------------------------------------------------ activities
+
+    def load_activities(self, file_path: str) -> int:
+        """Load activity intervals from an HDF5 'annotations' dataset (standard PysioViz format:
+        label, task_start, task_end[, track]). Replaces any loaded activities; returns the count."""
+        with h5py.File(file_path, 'r') as hdf5:
+            if 'annotations' not in hdf5:
+                raise KeyError("No 'annotations' dataset found.")
+            data = hdf5['annotations'][:]
+
+        names = data.dtype.names or ()
+        track_field = 'track' if 'track' in names else ('row' if 'row' in names else None)
+        segments = []
+        for row in data:
+            label = row['label'].decode('utf-8') if isinstance(row['label'], bytes) else str(row['label'])
+            start, end = float(row['task_start']), float(row['task_end'])
+            if end <= start:
+                continue
+            track = int(row[track_field]) if track_field else 0
+            segments.append(ActivitySegment(label=label, start_toa_s=start, end_toa_s=end, track=track))
+        segments.sort(key=lambda s: (s.start_toa_s, s.track))
+
+        self._activities = segments
+        self._activities_source = file_path
+        self._redraw_activities()
+
+        # Filter options: labels in order of first appearance
+        current = self.activity_filter_combo.currentText()
+        self.activity_filter_combo.blockSignals(True)
+        self.activity_filter_combo.clear()
+        self.activity_filter_combo.addItem(_ALL_ACTIVITIES)
+        for label in dict.fromkeys(s.label for s in segments):
+            self.activity_filter_combo.addItem(label)
+        idx = self.activity_filter_combo.findText(current)
+        self.activity_filter_combo.setCurrentIndex(max(0, idx))
+        self.activity_filter_combo.blockSignals(False)
+
+        self._update_activity_display()
+        self.activities_changed.emit()
+        return len(segments)
+
+    def activities_span(self) -> Optional[Tuple[float, float]]:
+        """(first activity start, last activity end) in absolute ToA, or None if none are loaded."""
+        if not self._activities:
+            return None
+        return min(s.start_toa_s for s in self._activities), max(s.end_toa_s for s in self._activities)
+
+    def _redraw_activities(self):
+        """Draw activities as translucent full-height bands behind the foot tracks."""
+        for item in self._activity_items:
+            self.plot_widget.removeItem(item)
+        self._activity_items.clear()
+
+        t0 = self.playback_engine.min_toa_s
+        for seg in self._activities:
+            color = QtGui.QColor(_activity_color(seg.label))
+            fill = QtGui.QColor(color)
+            fill.setAlpha(38)
+            band = QtWidgets.QGraphicsRectItem(seg.start_toa_s - t0, -0.5, seg.end_toa_s - seg.start_toa_s, 2.0)
+            band.setBrush(QtGui.QBrush(fill))
+            edge = QtGui.QPen(color)
+            edge.setCosmetic(True)
+            edge.setWidth(1)
+            edge.setStyle(QtCore.Qt.PenStyle.DotLine)
+            band.setPen(edge)
+            band.setZValue(-10)
+            band.setAcceptedMouseButtons(QtCore.Qt.MouseButton.NoButton)
+            self.plot_widget.addItem(band, ignoreBounds=True)
+
+            text = pg.TextItem(seg.label, color=color, anchor=(0, 0))
+            text.setPos(seg.start_toa_s - t0, 1.5)
+            text.setZValue(-9)
+            self.plot_widget.addItem(text, ignoreBounds=True)
+            self._activity_items += [band, text]
+
+    def _filtered_activities(self) -> List[ActivitySegment]:
+        label = self.activity_filter_combo.currentText()
+        if label == _ALL_ACTIVITIES:
+            return self._activities
+        return [s for s in self._activities if s.label == label]
+
+    def jump_to_adjacent_activity(self, direction: int):
+        """Move the playhead to the start of the next (direction > 0) or previous activity.
+        Previous goes to the start of the current activity first when the playhead is inside it."""
+        segments = self._filtered_activities()
+        if not segments:
+            return
+        cur = self.playback_engine.current_toa_s
+        eps = 1e-3
+        if direction > 0:
+            target = next((s for s in segments if s.start_toa_s > cur + eps), None)
+        else:
+            target = next((s for s in reversed(segments) if s.start_toa_s < cur - eps), None)
+        if target is None:
+            self.activity_label.setText(
+                ('Already at the last activity' if direction > 0 else 'Already at the first activity')
+                + f' · {self._activity_status(cur)}'
+            )
+            return
+        self.playback_engine.pause()
+        self.playback_engine.set_time(target.start_toa_s)
+        if self.zoom_activity_checkbox.isChecked():
+            self.zoom_to_activity(target)
+
+    def zoom_to_activity(self, seg: ActivitySegment):
+        t0 = self.playback_engine.min_toa_s
+        self.plot_widget.setXRange(
+            seg.start_toa_s - t0 - ACTIVITY_ZOOM_PADDING_S,
+            seg.end_toa_s - t0 + ACTIVITY_ZOOM_PADDING_S,
+            padding=0.0,  # pyrefly: ignore [bad-keyword-argument]
+        )
+
+    def zoom_full(self):
+        duration_s = max(1.0, self.playback_engine.duration_s)
+        self.plot_widget.setXRange(0.0, duration_s, padding=0.01)  # pyrefly: ignore [bad-keyword-argument]
+
+    def _activity_status(self, current_toa_s: float) -> str:
+        segments = self._filtered_activities()
+        inside = [i for i, s in enumerate(segments) if s.start_toa_s <= current_toa_s <= s.end_toa_s]
+        if inside:
+            s = segments[inside[0]]
+            t0 = self.playback_engine.min_toa_s
+            return (
+                f'{inside[0] + 1}/{len(segments)} · {s.label}  '
+                f'[{format_relative_time(s.start_toa_s - t0)} – {format_relative_time(s.end_toa_s - t0)}]'
+            )
+        return f'Between activities ({len(segments)} total)'
+
+    def _update_activity_display(self):
+        has = bool(self._activities)
+        for w in (self.btn_prev_activity, self.btn_next_activity, self.activity_filter_combo):
+            w.setEnabled(has)
+        if not has:
+            self.activity_label.setText('No activity annotations loaded')
+            return
+        self.activity_label.setText(self._activity_status(self.playback_engine.current_toa_s))
+
+    def _on_load_activities_dialog(self):
+        file_path, _ = QtWidgets.QFileDialog.getOpenFileName(
+            self, 'Load Activity Annotations HDF5', '', 'HDF5 Files (*.hdf5)'
+        )
+        if not file_path:
+            return
+        try:
+            n = self.load_activities(file_path)
+            self.selection_banner.setText(f'Loaded {n} activity annotations from {file_path}')
+        except Exception as e:
+            QtWidgets.QMessageBox.critical(self, 'Load Error', f'Failed to load activity annotations: {e}')
 
     def _event_for(self, marker: GaitEventMarkerItem) -> Optional[GaitEvent]:
         return next((ev for ev in self._events if ev.marker is marker), None)
@@ -387,7 +672,42 @@ class GaitEventTimelineDock(QtWidgets.QDockWidget):
         ev = self._event_for(marker)
         if ev is not None:
             ev.toa_s = self.playback_engine.min_toa_s + marker.rel_s
+            self.events_changed.emit()
         self._update_banner()
+
+    def _on_marker_context_menu(self, marker: GaitEventMarkerItem, screen_pos: QtCore.QPoint):
+        """Right-click menu on an event: move it to the other foot's track, change its type, or delete it."""
+        menu = QtWidgets.QMenu(self)
+        for side, (_, side_name) in SIDES.items():
+            if side != marker.side:
+                action = menu.addAction(f'Move to {side_name} Track')
+                action.triggered.connect(lambda _=False, sd=side: self._set_event_side(marker, sd))
+        for event_type, (short, long_name, _, _) in EVENT_TYPES.items():
+            if event_type != marker.event_type:
+                action = menu.addAction(f'Change to {short} ({long_name})')
+                action.triggered.connect(lambda _=False, et=event_type: self._set_event_type(marker, et))
+        menu.addSeparator()
+        delete_action = menu.addAction('Delete')
+        delete_action.triggered.connect(self._on_delete_selected)
+        menu.exec(screen_pos)
+
+    def _set_event_side(self, marker: GaitEventMarkerItem, side: str):
+        ev = self._event_for(marker)
+        if ev is None or side not in SIDES:
+            return
+        ev.side = side
+        marker.set_side(side)
+        self.events_changed.emit()
+        self._on_marker_selected(marker)
+
+    def _set_event_type(self, marker: GaitEventMarkerItem, event_type: str):
+        ev = self._event_for(marker)
+        if ev is None or event_type not in EVENT_TYPES:
+            return
+        ev.event_type = event_type
+        marker.set_event_type(event_type)
+        self.events_changed.emit()
+        self._on_marker_selected(marker)
 
     def _on_delete_selected(self):
         if self._selected is None:
@@ -395,6 +715,7 @@ class GaitEventTimelineDock(QtWidgets.QDockWidget):
         marker = self._selected
         self.plot_widget.removeItem(marker)
         self._events = [ev for ev in self._events if ev.marker is not marker]
+        self.events_changed.emit()
         self._selected = None
         self.btn_delete.setEnabled(False)
         self._update_banner('Gait event deleted. ')
@@ -451,27 +772,37 @@ class GaitEventTimelineDock(QtWidgets.QDockWidget):
         if not self._is_dragging_scrubber:
             self._is_dragging_scrubber = True
             self.playback_engine.start_scrubbing()
+            self.scrubber_follower.drag_started()
         self.playback_engine.scrub_to(self.playback_engine.min_toa_s + self.scrubber_line.value())
 
     def _on_scrubber_released(self):
         self._is_dragging_scrubber = False
+        self.scrubber_follower.drag_finished()
         self.playback_engine.finish_scrubbing(self.playback_engine.min_toa_s + self.scrubber_line.value())
 
     def _on_time_changed(self, current_toa_s: float):
         rel_s = self._to_rel(current_toa_s)
         if not self._is_dragging_scrubber:
             self.scrubber_line.setValue(rel_s)
+            self.scrubber_follower.ensure_visible(rel_s)
         self.time_display.setText(f'{format_relative_time(rel_s)} (ToA: {current_toa_s:.3f}s)')
+        if self._activities:
+            self.activity_label.setText(self._activity_status(current_toa_s))
 
     def _on_range_changed(self, min_toa_s: float, max_toa_s: float):
         duration_s = max(1.0, max_toa_s - min_toa_s)
         self.plot_widget.setXRange(0.0, duration_s, padding=0.01)  # pyrefly: ignore [bad-keyword-argument]
         self.plot_widget.setLimits(xMin=0.0, xMax=duration_s)
-        # Re-anchor existing markers to the new session start
+        # Re-anchor existing markers to the new range start; hide events outside a cropped range
         for ev in self._events:
             if ev.marker is not None:
+                in_range = min_toa_s <= ev.toa_s <= max_toa_s
                 ev.marker.setBounds([0.0, max(0.0, max_toa_s - min_toa_s)])
-                ev.marker.setValue(max(0.0, ev.toa_s - min_toa_s))
+                if in_range:
+                    ev.marker.setValue(ev.toa_s - min_toa_s)
+                ev.marker.setVisible(in_range)
+        if self._activities:
+            self._redraw_activities()
 
     def _on_playback_state_changed(self, is_playing: bool):
         self.btn_play.setText('⏸ Pause' if is_playing else '▶ Play')
@@ -490,73 +821,101 @@ class GaitEventTimelineDock(QtWidgets.QDockWidget):
 
     # ----------------------------------------------------------------- I/O
 
+    def _mark_unsaved(self):
+        self.unsaved_changes = True
+
+    def save_events(self, file_path: str) -> int:
+        """Write all gait events to `file_path` as a 'gait_events' compound dataset sorted by time.
+        Written to a temporary file first and then swapped in, so an interrupted save never
+        corrupts an existing file. Returns the number of events written."""
+        events = sorted(self._events, key=lambda e: e.toa_s)
+        dtype = np.dtype(
+            [
+                ('event', 'S16'),
+                ('side', 'S8'),
+                ('toa_s', np.float64),
+                ('rel_s', np.float64),
+            ]
+        )
+        arr = np.zeros(len(events), dtype=dtype)
+        # Relative to the full recording start, independent of any timeline cropping
+        t0 = self.session_start_toa_s if self.session_start_toa_s is not None else self.playback_engine.min_toa_s
+        for i, ev in enumerate(events):
+            arr[i]['event'] = ev.event_type.encode('utf-8')
+            arr[i]['side'] = ev.side.encode('utf-8')
+            arr[i]['toa_s'] = ev.toa_s
+            arr[i]['rel_s'] = ev.toa_s - t0
+
+        tmp_path = f'{file_path}.tmp'
+        with h5py.File(tmp_path, 'w') as hdf5:
+            ds = hdf5.create_dataset('gait_events', data=arr)
+            ds.attrs['total_events'] = len(events)
+            ds.attrs['session_start_toa_s'] = t0
+            ds.attrs['saved_timestamp'] = time.strftime('%Y-%m-%d %H:%M:%S')
+        os.replace(tmp_path, file_path)
+
+        self.events_file_path = file_path
+        self.unsaved_changes = False
+        return len(events)
+
     def _on_save_hdf5(self):
         """Save gait events as an HDF5 compound dataset 'gait_events', sorted by time."""
         if not self._events:
             QtWidgets.QMessageBox.warning(self, 'No Gait Events', 'There are no gait events to save.')
             return
 
+        default_path = self.events_file_path or 'gait_events.hdf5'
         file_path, _ = QtWidgets.QFileDialog.getSaveFileName(
-            self, 'Save Gait Events HDF5', 'gait_events.hdf5', 'HDF5 Files (*.hdf5)'
+            self, 'Save Gait Events HDF5', default_path, 'HDF5 Files (*.hdf5)'
         )
         if not file_path:
             return
 
         try:
-            events = sorted(self._events, key=lambda e: e.toa_s)
-            dtype = np.dtype(
-                [
-                    ('event', 'S16'),
-                    ('side', 'S8'),
-                    ('toa_s', np.float64),
-                    ('rel_s', np.float64),
-                ]
-            )
-            arr = np.zeros(len(events), dtype=dtype)
-            t0 = self.playback_engine.min_toa_s
-            for i, ev in enumerate(events):
-                arr[i]['event'] = ev.event_type.encode('utf-8')
-                arr[i]['side'] = ev.side.encode('utf-8')
-                arr[i]['toa_s'] = ev.toa_s
-                arr[i]['rel_s'] = ev.toa_s - t0
-
-            with h5py.File(file_path, 'w') as hdf5:
-                ds = hdf5.create_dataset('gait_events', data=arr)
-                ds.attrs['total_events'] = len(events)
-                ds.attrs['session_start_toa_s'] = t0
-                ds.attrs['saved_timestamp'] = time.strftime('%Y-%m-%d %H:%M:%S')
-
-            QtWidgets.QMessageBox.information(self, 'Saved', f'Saved {len(events)} gait events to {file_path}.')
+            n = self.save_events(file_path)
+            QtWidgets.QMessageBox.information(self, 'Saved', f'Saved {n} gait events to {file_path}.')
         except Exception as e:
             QtWidgets.QMessageBox.critical(self, 'Save Error', f'Failed to save gait events: {e}')
 
+    def load_events(self, file_path: str) -> Tuple[int, int]:
+        """Load gait events from an HDF5 file written by _on_save_hdf5, replacing current events.
+        Returns (loaded, skipped); raises KeyError when the file has no 'gait_events' dataset."""
+        with h5py.File(file_path, 'r') as hdf5:
+            if 'gait_events' not in hdf5:
+                raise KeyError("No 'gait_events' dataset found")
+            data = hdf5['gait_events'][:]
+
+        self.clear_events()
+        skipped = 0
+        for row in data:
+            event_type = row['event'].decode('utf-8') if isinstance(row['event'], bytes) else str(row['event'])
+            side = row['side'].decode('utf-8') if isinstance(row['side'], bytes) else str(row['side'])
+            event_type = LEGACY_EVENT_NAMES.get(event_type, event_type)
+            if event_type not in EVENT_TYPES or side not in SIDES:
+                skipped += 1
+                continue
+            self.add_event(event_type, side, float(row['toa_s']))
+        self._update_banner()
+        # Saving defaults back to the file the events came from
+        self.events_file_path = file_path
+        self.unsaved_changes = False
+        return len(data) - skipped, skipped
+
     def _on_load_hdf5(self):
         """Load gait events from an HDF5 file written by _on_save_hdf5 (replaces current events)."""
-        file_path, _ = QtWidgets.QFileDialog.getOpenFileName(self, 'Load Gait Events HDF5', '', 'HDF5 Files (*.hdf5)')
+        file_path, _ = QtWidgets.QFileDialog.getOpenFileName(
+            self, 'Load Gait Events HDF5', self.events_file_path or '', 'HDF5 Files (*.hdf5)'
+        )
         if not file_path:
             return
 
         try:
-            with h5py.File(file_path, 'r') as hdf5:
-                if 'gait_events' not in hdf5:
-                    QtWidgets.QMessageBox.warning(self, 'Invalid File', "No 'gait_events' dataset found.")
-                    return
-                data = hdf5['gait_events'][:]
-
-            self.clear_events()
-            skipped = 0
-            for row in data:
-                event_type = row['event'].decode('utf-8') if isinstance(row['event'], bytes) else str(row['event'])
-                side = row['side'].decode('utf-8') if isinstance(row['side'], bytes) else str(row['side'])
-                if event_type not in EVENT_TYPES or side not in SIDES:
-                    skipped += 1
-                    continue
-                self.add_event(event_type, side, float(row['toa_s']))
-            self._update_banner()
-
-            msg = f'Loaded {len(data) - skipped} gait events.'
+            loaded, skipped = self.load_events(file_path)
+            msg = f'Loaded {loaded} gait events.'
             if skipped:
                 msg += f' Skipped {skipped} with unknown event type or side.'
             QtWidgets.QMessageBox.information(self, 'Loaded', msg)
+        except KeyError as e:
+            QtWidgets.QMessageBox.warning(self, 'Invalid File', str(e))
         except Exception as e:
             QtWidgets.QMessageBox.critical(self, 'Load Error', f'Failed to load gait events: {e}')
