@@ -126,28 +126,30 @@ def compare_events(
     return rows
 
 
-STATS_HEADER = ['layer', 'event', 'side', 'n_reference', 'n_detected', 'tp', 'fp', 'fn', 'precision', 'recall',
+STATS_HEADER = ['layer', 'activity', 'event', 'side', 'n_reference', 'n_detected', 'tp', 'fp', 'fn', 'precision', 'recall',
                 'f1', 'mean_error_ms', 'sd_error_ms', 'mae_ms', 'median_error_ms']
 
 
-def stats_row(layer_name: str, s: MatchStats) -> list:
+def stats_row(layer_name: str, s: MatchStats, group: str = 'all') -> list:
+    """One table / CSV row; `group` is the activity class the stats are restricted to ('all' = none)."""
     def ms(v: float):
         return round(v * 1000.0, 1) if np.isfinite(v) else ''
 
     def ratio(v: float):
         return round(v, 4) if np.isfinite(v) else ''
 
-    return [layer_name, EVENT_SHORT.get(s.event_type, s.event_type), s.side, s.n_reference, s.n_detected,
+    return [layer_name, group, EVENT_SHORT.get(s.event_type, s.event_type), s.side, s.n_reference, s.n_detected,
             s.tp, s.fp, s.fn, ratio(s.precision), ratio(s.recall), ratio(s.f1),
             ms(s.mean_error_s), ms(s.sd_error_s), ms(s.mae_s), ms(s.median_error_s)]
 
 
-def write_stats_csv(path: str, results: Sequence[Tuple[str, List[MatchStats]]], header_note: str = ''):
+def write_stats_csv(path: str, results: Sequence[Tuple[str, str, List[MatchStats]]], header_note: str = ''):
+    """`results`: (layer name, activity class or 'all', stats) per comparison."""
     with open(path, 'w', newline='', encoding='utf-8') as f:
         writer = csv.writer(f)
         if header_note:
             writer.writerow([f'# {header_note}'])
         writer.writerow(STATS_HEADER)
-        for layer_name, stats in results:
+        for layer_name, group, stats in results:
             for s in stats:
-                writer.writerow(stats_row(layer_name, s))
+                writer.writerow(stats_row(layer_name, s, group))

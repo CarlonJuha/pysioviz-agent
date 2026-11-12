@@ -572,8 +572,9 @@ class GaitMethodsDock(QtWidgets.QDockWidget):
 class CompareDialog(QtWidgets.QDialog):
     """Accuracy of method layers against the manual annotations."""
 
-    COLUMNS = ['Layer', 'Event', 'Side', 'Ref', 'Det', 'TP', 'FP', 'FN', 'Precision', 'Recall', 'F1',
+    COLUMNS = ['Layer', 'Activity', 'Event', 'Side', 'Ref', 'Det', 'TP', 'FP', 'FN', 'Precision', 'Recall', 'F1',
                'Bias ms', 'SD ms', 'MAE ms']
+    _FIRST_NUMERIC_COLUMN = 4
 
     def __init__(self, timeline: GaitEventTimelineDock, parent: Optional[QtWidgets.QWidget] = None):
         super().__init__(parent)
@@ -581,7 +582,7 @@ class CompareDialog(QtWidgets.QDialog):
         self.resize(980, 560)
         self.setStyleSheet(_STYLE)
         self.timeline = timeline
-        self._results: List[Tuple[str, list]] = []
+        self._results: List[Tuple[str, str, list]] = []  # (layer name, activity class or 'all', stats)
 
         layout = QtWidgets.QVBoxLayout(self)
         form = QtWidgets.QHBoxLayout()
@@ -613,6 +614,19 @@ class CompareDialog(QtWidgets.QDialog):
         self.scope.setToolTip('Only events in these ranges are compared, so unannotated parts of the recording '
                               'do not count as false positives.')
         form.addWidget(self.scope)
+
+        form.addWidget(QtWidgets.QLabel('Group by'))
+        self.group_by = QtWidgets.QComboBox()
+        self.group_by.addItem('Overall', 'overall')
+        self.group_by.addItem('Activity class', 'activity')
+        self.group_by.setToolTip('Activity class: compare separately inside the activities of each label '
+                                 '(e.g. Walking straight, Stair up). Needs activity annotations.')
+        form.addWidget(self.group_by)
+
+        self.per_foot = QtWidgets.QCheckBox('Per-foot rows')
+        self.per_foot.setChecked(True)
+        self.per_foot.setToolTip('Show left and right foot rows; otherwise only both-feet totals per event type.')
+        form.addWidget(self.per_foot)
         form.addStretch()
         layout.addLayout(form)
 
@@ -640,7 +654,9 @@ class CompareDialog(QtWidgets.QDialog):
 
         note = QtWidgets.QLabel('Events are matched one-to-one per foot and event type within the tolerance. '
                                 'Bias = mean(detected − reference): positive means the method is late. '
-                                'Use the bias to set offsets (e.g. the hip angle method\'s IC / TC offset).')
+                                'Use the bias to set offsets (e.g. the hip angle method\'s IC / TC offset). '
+                                'Per activity class, events inside overlapping activities of different classes '
+                                'count for each of them.')
         note.setWordWrap(True)
         note.setStyleSheet('color: #64748b; font-size: 10px;')
         layout.addWidget(note)
@@ -658,6 +674,8 @@ class CompareDialog(QtWidgets.QDialog):
         self.tolerance.valueChanged.connect(self._recompute)
         self.reference.currentIndexChanged.connect(self._recompute)
         self.scope.currentIndexChanged.connect(self._recompute)
+        self.group_by.currentIndexChanged.connect(self._on_group_by_changed)
+        self.per_foot.toggled.connect(self._recompute)
         self.layer_list.itemChanged.connect(self._recompute)
         self._recompute()
 
@@ -678,42 +696,93 @@ class CompareDialog(QtWidgets.QDialog):
                     f'{len(acts)} activities containing reference events'
         return [(float(times.min()) - tol, float(times.max()) + tol)], 'span of the reference events'
 
+    def _on_group_by_changed(self, *_):
+        # Per-class tables get long; start them with both-feet totals only
+        self.per_foot.blockSignals(True)
+        self.per_foot.setChecked(self.group_by.currentData() == 'overall')
+        self.per_foot.blockSignals(False)
+        self._recompute()
+
+    def _class_ranges(self, reference) -> List[Tuple[str, List[TimeRange], int]]:
+        """(activity label, merged ranges, n reference events) per class, most annotated class first.
+        Uses the same scope as the overall comparison (activities containing reference events, activities
+        overlapping the reference span, or all activities)."""
+        acts = self.timeline.activities
+        scope = self.scope.currentData()
+        times = np.array([t for _, _, t in reference]) if reference else np.array([])
+        if scope == 'activities' and len(times):
+            acts = [a for a in acts if np.any((times >= a.start_toa_s) & (times <= a.end_toa_s))]
+        elif scope == 'span' and len(times):
+            lo, hi = float(times.min()), float(times.max())
+            acts = [a for a in acts if a.end_toa_s >= lo and a.start_toa_s <= hi]
+        out = []
+        for label in dict.fromkeys(a.label for a in acts):
+            ranges = merge_ranges([(a.start_toa_s, a.end_toa_s) for a in acts if a.label == label])
+            inside = np.zeros(len(times), dtype=bool)
+            for lo, hi in ranges:
+                inside |= (times >= lo) & (times <= hi)
+            out.append((label, ranges, int(inside.sum())))
+        return sorted(out, key=lambda x: (-x[2], x[0]))
+
     def _recompute(self, *_):
         reference = self._reference_events()
-        ranges, scope_text = self._ranges(reference)
         tol = self.tolerance.value() / 1000.0
         checked = {self.layer_list.item(i).data(QtCore.Qt.ItemDataRole.UserRole)
                    for i in range(self.layer_list.count())
                    if self.layer_list.item(i).checkState() == QtCore.Qt.CheckState.Checked}
+        layers = [lay for lay in self.timeline.layers if lay.layer_id in checked]
+        detected = {lay.layer_id: [(e.event_type, e.side, e.toa_s) for e in lay.events] for lay in layers}
         self._results = []
-        for layer in self.timeline.layers:
-            if layer.layer_id not in checked:
-                continue
-            detected = [(e.event_type, e.side, e.toa_s) for e in layer.events]
-            self._results.append((layer.name, compare_events(reference, detected, tol, ranges)))
 
-        n_ref = sum(1 for _, _, t in reference if ranges is None or any(lo <= t <= hi for lo, hi in ranges))
-        if not reference:
-            self.summary.setText('No reference events: annotate (or accept and correct) events first.')
+        if self.group_by.currentData() == 'activity':
+            classes = self._class_ranges(reference)
+            for label, ranges, _ in classes:
+                for layer in layers:
+                    self._results.append(
+                        (layer.name, label, compare_events(reference, detected[layer.layer_id], tol, ranges)))
+            if not self.timeline.activities:
+                self.summary.setText('No activity annotations loaded: load them to compare per activity class.')
+            elif not reference:
+                self.summary.setText('No reference events: annotate (or accept and correct) events first.')
+            else:
+                self.summary.setText(
+                    f'{len(classes)} activity classes, reference events per class: '
+                    + ', '.join(f'{lab} {n}' for lab, _, n in classes)
+                    + f' · tolerance {self.tolerance.value():.0f} ms')
         else:
-            self.summary.setText(f'{n_ref} reference events · compared in {scope_text} · tolerance '
-                                 f'{self.tolerance.value():.0f} ms')
+            ranges, scope_text = self._ranges(reference)
+            for layer in layers:
+                self._results.append(
+                    (layer.name, 'all', compare_events(reference, detected[layer.layer_id], tol, ranges)))
+            n_ref = sum(1 for _, _, t in reference if ranges is None or any(lo <= t <= hi for lo, hi in ranges))
+            if not reference:
+                self.summary.setText('No reference events: annotate (or accept and correct) events first.')
+            else:
+                self.summary.setText(f'{n_ref} reference events · compared in {scope_text} · tolerance '
+                                     f'{self.tolerance.value():.0f} ms')
 
-        rows = [(name, s) for name, stats in self._results for s in stats]
+        per_foot = self.per_foot.isChecked()
+        rows = [(name, group, s) for name, group, stats in self._results for s in stats
+                if per_foot or s.side == 'both']
+        self.table.setAlternatingRowColors(False)
         self.table.setRowCount(len(rows))
-        for r, (name, s) in enumerate(rows):
-            values = stats_row(name, s)
-            # stats_row: layer, event, side, n_ref, n_det, tp, fp, fn, precision, recall, f1, mean, sd, mae, median
-            shown = values[:14]
-            for c, v in enumerate(shown):
+        # Alternate the background per activity class block (per layer block when not grouped)
+        block_colors = (QtGui.QColor('#12131c'), QtGui.QColor('#191c29'))
+        block, last_key = 1, None
+        for r, (name, group, s) in enumerate(rows):
+            key = group if group != 'all' else name
+            if key != last_key:
+                block, last_key = (block + 1) % 2, key
+            values = stats_row(name, s, group)[:len(self.COLUMNS)]
+            for c, v in enumerate(values):
                 item = QtWidgets.QTableWidgetItem(str(v))
-                if c >= 3:
+                if c >= self._FIRST_NUMERIC_COLUMN:
                     item.setTextAlignment(QtCore.Qt.AlignmentFlag.AlignRight | QtCore.Qt.AlignmentFlag.AlignVCenter)
-                if s.side == 'both':
+                item.setBackground(block_colors[block])
+                if s.side == 'both' and s.event_type == 'all':
                     font = item.font()
-                    font.setBold(s.event_type == 'all')
+                    font.setBold(True)
                     item.setFont(font)
-                    item.setBackground(QtGui.QColor('#1b1e2b'))
                 self.table.setItem(r, c, item)
         self.table.resizeColumnsToContents()
 
@@ -723,7 +792,8 @@ class CompareDialog(QtWidgets.QDialog):
         if not path:
             return
         note = (f'reference={self.reference.currentText()}; scope={self.scope.currentText()}; '
-                f'tolerance_ms={self.tolerance.value():.0f}; exported {time.strftime("%Y-%m-%d %H:%M:%S")}')
+                f'group_by={self.group_by.currentText()}; tolerance_ms={self.tolerance.value():.0f}; '
+                f'exported {time.strftime("%Y-%m-%d %H:%M:%S")}')
         try:
             write_stats_csv(path, self._results, header_note=note)
         except Exception as e:
