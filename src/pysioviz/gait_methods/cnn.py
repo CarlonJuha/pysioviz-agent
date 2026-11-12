@@ -202,7 +202,11 @@ class CnnEventsMethod(GaitMethod):
         p = self.resolve_params(params)
         path = p['model_path'] or next(iter(find_models(str(Path(data.path).parent))), '')
         if not path:
-            raise FileNotFoundError(f'No model file given and none found in {Path(data.path).parent / MODELS_DIR}')
+            session = Path(data.path).parent
+            raise FileNotFoundError(
+                f'no trained model in {session / MODELS_DIR}. Select a .npz model file, or train one on this '
+                f'session\'s annotations: uv run python scripts/train_gait_cnn.py --session "{session}" --leave-out none'
+            )
         model = GaitCnnModel(path)
         threshold = float(p['threshold']) or model.threshold
         fs = data.sampling_rate_hz
