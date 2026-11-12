@@ -9,7 +9,9 @@ from typing import Optional, Tuple
 
 from PyQt6 import QtCore, QtGui, QtWidgets
 
+from pysioviz.gait_methods.xsens_data import find_mvn_file
 from pysioviz.qt.main_window import PysiovizMainWindow
+from pysioviz.qt.widgets.gait_methods_dock import GaitMethodsDock
 from pysioviz.qt.widgets.gait_imu_dock import GaitImuDock
 from pysioviz.qt.widgets.gait_event_timeline_dock import (
     EVENT_HOTKEYS,
@@ -57,16 +59,23 @@ class GaitMainWindow(PysiovizMainWindow):
     def _create_timeline_dock(self) -> QtWidgets.QDockWidget:
         return GaitEventTimelineDock(self.playback_engine, self)
 
+    def _create_docks(self):
+        super()._create_docks()
+        # Automatic detection pane, tabbed with the notes in the left column
+        self.methods_dock = GaitMethodsDock(self.playback_engine, self.timeline_dock, self)
+        self.addDockWidget(QtCore.Qt.DockWidgetArea.TopDockWidgetArea, self.methods_dock)
+        self.tabifyDockWidget(self.notes_dock, self.methods_dock)
+        self.methods_dock.raise_()
+
     def load_session(self, session_path: str):
         super().load_session(session_path)
         engine = self.playback_engine
         self._session_range = (engine.min_toa_s, engine.max_toa_s)
         self.timeline_dock.session_start_toa_s = engine.min_toa_s
-        for name in ('mvn_analyze.hdf5', 'mvn-analyze.hdf5'):
-            mvn_h5 = Path(session_path) / name
-            if mvn_h5.exists():
-                self.imu_dock.set_source(str(mvn_h5))
-                break
+        mvn_h5 = find_mvn_file(session_path)
+        if mvn_h5 is not None:
+            self.imu_dock.set_source(mvn_h5)
+        self.methods_dock.set_source(mvn_h5)
 
         # Annotation files next to the recording are loaded automatically
         session_dir = Path(session_path)
@@ -84,11 +93,15 @@ class GaitMainWindow(PysiovizMainWindow):
         # New sessions save gait events next to the recording by default
         events_h5 = session_dir / self.GAIT_EVENTS_FILE
         self.timeline_dock.events_file_path = str(events_h5)
-        self.timeline_dock.clear_events()  # drop events of a previously opened session
+        # Drop events and method layers of a previously opened session
+        self.timeline_dock.clear_events()
+        self.timeline_dock.clear_layers()
         if events_h5.exists():
             try:
                 n, _ = self.timeline_dock.load_events(str(events_h5))
-                loaded.append(f'{n} gait events ({events_h5.name})')
+                n_layers = len(self.timeline_dock.layers)
+                loaded.append(f'{n} gait events' + (f' + {n_layers} method layers' if n_layers else '')
+                              + f' ({events_h5.name})')
             except Exception as e:
                 print(f'Could not load gait events {events_h5}: {e}', flush=True)
         if loaded:
@@ -244,6 +257,14 @@ class GaitMainWindow(PysiovizMainWindow):
         next_act_action.setShortcut('Ctrl+Right')
         next_act_action.triggered.connect(lambda: self.timeline_dock.jump_to_adjacent_activity(1))
         gait_menu.addAction(next_act_action)
+
+        gait_menu.addSeparator()
+        pane_action = self.methods_dock.toggleViewAction()
+        pane_action.setText('Auto Annotation Pane')
+        gait_menu.addAction(pane_action)
+        compare_action = QtGui.QAction('Compare Method Layers with Manual...', self)
+        compare_action.triggered.connect(self.methods_dock.open_compare_dialog)
+        gait_menu.addAction(compare_action)
 
         full_action = QtGui.QAction('Zoom to Full Timeline', self)
         full_action.triggered.connect(self.timeline_dock.zoom_full)

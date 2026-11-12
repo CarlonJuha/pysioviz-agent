@@ -65,7 +65,32 @@ When a session is opened, `annotations_tasks.hdf5` (or `annotations.hdf5`) and `
 
 **Settings → Autosave Gait Events** (on by default) saves changed events every 5 min to the session's `gait_events.hdf5`, and again when the window is closed; the interval (1–30 min) is set under **Settings → Autosave Interval**.
 
-Click an event to select it, double-click to unlock dragging; dragged events snap to the scrubber. Right-click an event to move it to the other foot's track, change it between TC and IC, or delete it. Events are saved (`Ctrl+S`) to an HDF5 `gait_events` dataset with fields `event` (`terminal_contact` / `initial_contact`; files with the older `toe_off` / `heel_strike` names still load), `side` (`left` / `right`), `toa_s` (absolute time of arrival) and `rel_s` (seconds since session start).
+Click an event to select it, double-click to unlock dragging; dragged events snap to the scrubber. Right-click an event to move it to the other foot's track, change it between TC and IC, or delete it. Events are saved (`Ctrl+S`) to an HDF5 `gait_events` dataset with fields `event` (`terminal_contact` / `initial_contact`; files with the older `toe_off` / `heel_strike` names still load), `side` (`left` / `right`), `toa_s` (absolute time of arrival), `rel_s` (seconds since session start) and `source` (provenance, see below).
+
+#### Automatic annotation and method comparison
+The **Auto Annotation** pane (tabbed with Notes; **Gait → Auto Annotation Pane**) runs gait event detection methods on the Xsens recording (`mvn-analyze.hdf5`) and keeps every run as a read-only **method layer**, so algorithm output and manual annotations stay separate and can be compared.
+
+| Method | Input | Events | Needs |
+| --- | --- | --- | --- |
+| Xsens hip angle extrema | Hip flexion from pelvis and upper leg orientations | IC at max flexion, TC at max extension (+ offsets) | — |
+| gaitmap ZUPT stance | Foot IMU, gaitmap Norm / ARED / SHOE ZUPT detector | IC / TC at stance start / end, stance bars | `gaitmap` |
+| gaitmap Herzer events | Foot IMU, strides from ZUPT stance ends (or Barth DTW) | IC, TC | `gaitmap` |
+| gaitmap Rampp events | Foot IMU, Barth DTW strides | IC, TC | `gaitmap_mad` |
+
+The foot IMU is the raw Xsens foot tracker signal rotated into the anatomical foot frame using Xsens' own sensor and segment orientations, then converted to gaitmap's foot body frame. Choose the feet and what to analyse (whole recording, timeline range, all or filtered activities, current activity, visible range), set the parameters and run; the run's method, parameters, scope and library versions are stored with the layer.
+
+Each visible layer is drawn as a coloured lane at the bottom of both foot tracks. Right-click a lane (or use **Accept into manual**) to copy detections into the manual annotations: one event, the current activity, the visible range or the whole layer; events already annotated within 30 ms are skipped. Copied events keep their origin in `source` and are labelled `·A` (`accepted:<layer id>:<name>`), or `·C` once moved or changed by hand (`corrected:...`); events you add yourself are `manual`. Layers are saved in the same `gait_events.hdf5` under `method_layers/`.
+
+**Compare…** matches each layer one-to-one against the manual annotations per foot and event type within a tolerance (default 100 ms), only inside activities that contain reference events (or the span of the reference events, or everything), and reports TP / FP / FN, precision, recall, F1 and the timing bias, SD and MAE (bias = detected − manual; positive = late). The reference can be manual events only, manual + corrected, or everything on the manual track; results export to CSV.
+
+gaitmap is optional. It pins `numpy<2.1` and `pandas<2.4`:
+
+```bash
+uv sync --extra gaitmap        # gaitmap (MIT): ZUPT and Herzer methods
+uv sync --extra gaitmap-mad    # also gaitmap_mad (AGPL-3.0): Barth DTW strides and Rampp events
+```
+
+`gaitmap_mad` is licensed AGPL-3.0; distributing PysioViz bundled with it requires an AGPL-compatible license.
 
 ### FFmpeg
 To process video files, you will have to install [FFmpeg](https://ffmpeg.org/).

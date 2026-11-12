@@ -52,10 +52,21 @@ dependencies = [
   "pyqtgraph",
   "pyarrow",
   "zarr",
+  "scipy",
 ]
 
 [project.optional-dependencies]
 local = ["PyQt6", "PyOpenGL"]
+# Gait event detection with gaitmap in pysioviz-gait (MIT). gaitmap pins numpy<2.1 and pandas<2.4.
+gaitmap = [
+  "gaitmap>=2.6; python_version >= '3.9'",
+]
+# Adds the gaitmap_mad algorithms (Barth DTW, Rampp event detection). gaitmap_mad is AGPL-3.0:
+# distributing pysioviz bundled with it requires an AGPL-compatible license.
+gaitmap-mad = [
+  "gaitmap>=2.6; python_version >= '3.9'",
+  "gaitmap_mad>=2.6; python_version >= '3.9'",
+]
 
 [project.scripts]
 pysioviz = "pysioviz.main:main"

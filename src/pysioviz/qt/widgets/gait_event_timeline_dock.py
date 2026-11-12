@@ -10,6 +10,9 @@ Interaction:
 - Delete / Backspace (or the Delete button) removes the selected event.
 - Activity annotations (HDF5 from the standard PysioViz tool) can be loaded as read-only
   background bands; Prev / Next jumps the playhead (and zoom) from activity to activity.
+- Method layers (automatic detections, see pysioviz.gait_methods) are drawn as read-only lanes at
+  the bottom of each foot track. Right-click a lane to accept detected events into the manual
+  annotations; accepted events keep their provenance ('accepted:...', 'corrected:...' once edited).
 """
 
 from dataclasses import dataclass
@@ -22,6 +25,19 @@ import h5py
 from PyQt6 import QtCore, QtGui, QtWidgets
 import pyqtgraph as pg
 
+from pysioviz.gait_methods.base import DetectedEvent
+from pysioviz.gait_methods.layers import (
+    LAYER_COLORS,
+    SOURCE_ACCEPTED,
+    SOURCE_CORRECTED,
+    SOURCE_MANUAL,
+    MethodLayer,
+    accepted_source,
+    corrected_source,
+    read_layers,
+    source_kind,
+    write_layers,
+)
 from pysioviz.qt.playback_engine import PlaybackEngine
 from pysioviz.qt.time_axis_item import RelativeTimeAxisItem
 from pysioviz.qt.widgets.timeline_follow import ScrubberEdgeFollower
@@ -64,6 +80,17 @@ ACTIVITY_ZOOM_PADDING_S: float = 1.0
 
 _ALL_ACTIVITIES = 'All activities'
 
+# Label suffix of manual events taken over from a method layer: accepted as is / edited afterwards
+SOURCE_LABEL_SUFFIX = {SOURCE_MANUAL: '', SOURCE_ACCEPTED: '·A', SOURCE_CORRECTED: '·C'}
+SOURCE_DESCRIPTION = {SOURCE_MANUAL: 'manual', SOURCE_ACCEPTED: 'accepted from', SOURCE_CORRECTED: 'corrected from'}
+
+# Vertical extent of the method layer lanes inside each foot track (track row r spans r-0.5 .. r+0.5)
+LANE_BOTTOM = -0.46
+LANE_TOP = -0.14
+
+# Pixel distance within which a click on a lane hits a detected event
+LANE_HIT_PX = 6
+
 _IDLE_BANNER ='Add events at the scrubber (W/E = Left TC/IC, S/D = Right TC/IC). Double-click an event to drag it.'
 
 
@@ -76,10 +103,11 @@ class GaitEventMarkerItem(pg.InfiniteLine):
     sigSelected = QtCore.pyqtSignal(object)
     sigContextMenu = QtCore.pyqtSignal(object, object)  # (marker, global screen QPoint)
 
-    def __init__(self, event_type: str, side: str, rel_s: float):
+    def __init__(self, event_type: str, side: str, rel_s: float, source: str = SOURCE_MANUAL):
         short, _, color, style = EVENT_TYPES[event_type]
         self.event_type = event_type
         self.side = side
+        self.source = source
         self.is_selected = False
         self.is_active = False
         self._color = color
@@ -89,7 +117,7 @@ class GaitEventMarkerItem(pg.InfiniteLine):
             angle=90,
             movable=False,
             pen=self._make_pen(),
-            label=short,
+            label=self._label_text(),
             labelOpts={
                 'position': 0.88,
                 'color': color,
@@ -119,6 +147,14 @@ class GaitEventMarkerItem(pg.InfiniteLine):
             self.label.updatePosition()
         self.update()
 
+    def _label_text(self) -> str:
+        return EVENT_TYPES[self.event_type][0] + SOURCE_LABEL_SUFFIX.get(source_kind(self.source), '')
+
+    def set_source(self, source: str):
+        self.source = source
+        if self.label is not None:
+            self.label.setFormat(self._label_text())
+
     def set_event_type(self, event_type: str):
         """Change the event type (TC / IC), updating color, style and label."""
         short, _, color, style = EVENT_TYPES[event_type]
@@ -126,7 +162,7 @@ class GaitEventMarkerItem(pg.InfiniteLine):
         self._color = color
         self._style = style
         if self.label is not None:
-            self.label.setFormat(short)
+            self.label.setFormat(self._label_text())
             self.label.setColor(color)
         self._refresh()
 
@@ -182,6 +218,104 @@ class GaitEvent:
     side: str
     toa_s: float
     marker: Optional[GaitEventMarkerItem] = None
+    # 'manual', or 'accepted:<layer id>:<layer name>' / 'corrected:...' when taken over from a method layer
+    source: str = SOURCE_MANUAL
+
+
+class MethodLayerLaneItem(pg.GraphicsObject):
+    """Read-only lane showing one method layer's events (ticks) and stance phases (bars) for one foot."""
+
+    sigContextMenu = QtCore.pyqtSignal(object, object, object)  # (lane, DetectedEvent or None, screen QPoint)
+    sigJump = QtCore.pyqtSignal(float)  # toa_s of a double-clicked event
+
+    def __init__(self, layer: MethodLayer, side: str, y0: float, y1: float, engine: PlaybackEngine):
+        super().__init__()
+        self.layer = layer
+        self.side = side
+        self.y0, self.y1 = y0, y1
+        self._engine = engine
+        self._times: Dict[str, np.ndarray] = {
+            et: np.array(sorted(e.toa_s for e in layer.events if e.side == side and e.event_type == et))
+            for et in EVENT_TYPES
+        }
+        stances = sorted((s.start_toa_s, s.end_toa_s) for s in layer.stances if s.side == side)
+        self._stances = np.array(stances, dtype=float).reshape(-1, 2)
+        self.setZValue(2)
+        self.setToolTip(f'{layer.name} ({layer.method_label}) · {SIDES[side][1]}\n'
+                        'Right-click to accept events into the manual annotations')
+
+    def boundingRect(self) -> QtCore.QRectF:
+        return QtCore.QRectF(0.0, self.y0, max(1.0, self._engine.duration_s), self.y1 - self.y0)
+
+    def refresh_range(self):
+        self.prepareGeometryChange()
+        self.update()
+
+    def paint(self, painter: QtGui.QPainter, *args):
+        vb = self.getViewBox()
+        if vb is None:
+            return
+        x_lo, x_hi = vb.viewRange()[0]
+        t0 = self._engine.min_toa_s
+        color = QtGui.QColor(self.layer.color)
+        height = self.y1 - self.y0
+
+        background = QtGui.QColor(color)
+        background.setAlpha(45)
+        painter.fillRect(QtCore.QRectF(max(0.0, x_lo), self.y0, max(0.0, x_hi - max(0.0, x_lo)), height), background)
+
+        if len(self._stances):
+            bar = QtGui.QColor(color)
+            bar.setAlpha(110)
+            rel = self._stances - t0
+            visible = (rel[:, 1] >= x_lo) & (rel[:, 0] <= x_hi)
+            y_bar = self.y0 + 0.3 * height
+            for start, end in rel[visible]:
+                painter.fillRect(QtCore.QRectF(start, y_bar, end - start, 0.4 * height), bar)
+
+        for event_type, times in self._times.items():
+            if not len(times):
+                continue
+            rel = times - t0
+            lo, hi = np.searchsorted(rel, [x_lo, x_hi])
+            if hi <= lo:
+                continue
+            pen = QtGui.QPen(QtGui.QColor(EVENT_TYPES[event_type][2]))
+            pen.setCosmetic(True)
+            pen.setWidthF(1.6)
+            painter.setPen(pen)
+            painter.drawLines([QtCore.QLineF(x, self.y0, x, self.y1) for x in rel[lo:hi]])
+
+    def nearest_event(self, x_rel: float) -> Optional[DetectedEvent]:
+        """The detected event closest to x (relative seconds), if within a few pixels."""
+        px = self.pixelWidth() or 0.0
+        tolerance = LANE_HIT_PX * px if px > 0 else 0.05
+        t = self._engine.min_toa_s + x_rel
+        best: Optional[DetectedEvent] = None
+        best_d = tolerance
+        for event_type, times in self._times.items():
+            if not len(times):
+                continue
+            i = int(np.searchsorted(times, t))
+            for k in (i - 1, i):
+                if 0 <= k < len(times) and abs(times[k] - t) <= best_d:
+                    best_d = abs(times[k] - t)
+                    best = DetectedEvent(event_type, self.side, float(times[k]))
+        return best
+
+    def mouseClickEvent(self, ev):
+        if ev.button() == QtCore.Qt.MouseButton.RightButton:
+            ev.accept()
+            self.sigContextMenu.emit(self, self.nearest_event(ev.pos().x()), ev.screenPos().toPoint())
+        elif ev.button() == QtCore.Qt.MouseButton.LeftButton and ev.double():
+            hit = self.nearest_event(ev.pos().x())
+            if hit is not None:
+                ev.accept()
+                self.sigJump.emit(hit.toa_s)
+            else:
+                ev.ignore()
+        else:
+            ev.ignore()
 
 
 @dataclass
@@ -208,6 +342,8 @@ class GaitEventTimelineDock(QtWidgets.QDockWidget):
     events_changed = QtCore.pyqtSignal()
     # Emitted after activity annotations are (re)loaded
     activities_changed = QtCore.pyqtSignal()
+    # Emitted when method layers are added, removed, renamed, shown / hidden or loaded
+    layers_changed = QtCore.pyqtSignal()
 
     def __init__(
         self,
@@ -224,6 +360,9 @@ class GaitEventTimelineDock(QtWidgets.QDockWidget):
         self._is_dragging_scrubber = False
 
         self._activities: List[ActivitySegment] = []
+        # Automatic detection results (read-only); drawn as lanes inside the foot tracks
+        self.layers: List[MethodLayer] = []
+        self._lane_items: List[MethodLayerLaneItem] = []
         self._activity_items: list = []  # graphics items drawn for the activity bands
         self._activities_source: str = ''
         # Start of the full recording. Saved 'rel_s' values are relative to this, so they do not
@@ -234,6 +373,7 @@ class GaitEventTimelineDock(QtWidgets.QDockWidget):
         # True when events changed since they were last loaded or saved (drives autosave)
         self.unsaved_changes: bool = False
         self.events_changed.connect(self._mark_unsaved)
+        self.layers_changed.connect(self._mark_unsaved)
 
         self._build_ui()
 
@@ -460,15 +600,15 @@ class GaitEventTimelineDock(QtWidgets.QDockWidget):
         if ev.marker is not None:
             self._on_marker_selected(ev.marker)
 
-    def add_event(self, event_type: str, side: str, toa_s: float) -> GaitEvent:
-        marker = GaitEventMarkerItem(event_type, side, self._to_rel(toa_s))
+    def add_event(self, event_type: str, side: str, toa_s: float, source: str = SOURCE_MANUAL) -> GaitEvent:
+        marker = GaitEventMarkerItem(event_type, side, self._to_rel(toa_s), source)
         marker.setBounds([0.0, max(0.0, self.playback_engine.duration_s)])
         marker.sigSelected.connect(self._on_marker_selected)
         marker.sigDragged.connect(self._on_marker_dragged)
         marker.sigPositionChangeFinished.connect(self._on_marker_moved)
         marker.sigContextMenu.connect(self._on_marker_context_menu)
         self.plot_widget.addItem(marker)
-        ev = GaitEvent(event_type=event_type, side=side, toa_s=float(toa_s), marker=marker)
+        ev = GaitEvent(event_type=event_type, side=side, toa_s=float(toa_s), marker=marker, source=source)
         self._events.append(ev)
         self.events_changed.emit()
         return ev
@@ -484,6 +624,133 @@ class GaitEventTimelineDock(QtWidgets.QDockWidget):
     def events_in_range(self, start_toa_s: float, end_toa_s: float) -> List[GaitEvent]:
         """Events with start_toa_s <= toa_s <= end_toa_s."""
         return [ev for ev in self._events if start_toa_s <= ev.toa_s <= end_toa_s]
+
+    @property
+    def events(self) -> List[GaitEvent]:
+        """All manual events (read-only view)."""
+        return list(self._events)
+
+    # ---------------------------------------------------------- method layers
+
+    def add_layer(self, layer: MethodLayer):
+        used = {lay.color for lay in self.layers}
+        if layer.color in used:
+            layer.color = next((c for c in LAYER_COLORS if c not in used), LAYER_COLORS[len(self.layers) % len(LAYER_COLORS)])
+        self.layers.append(layer)
+        self._redraw_layers()
+        self.layers_changed.emit()
+
+    def layer_by_id(self, layer_id: str) -> Optional[MethodLayer]:
+        return next((lay for lay in self.layers if lay.layer_id == layer_id), None)
+
+    def remove_layer(self, layer_id: str):
+        self.layers = [lay for lay in self.layers if lay.layer_id != layer_id]
+        self._redraw_layers()
+        self.layers_changed.emit()
+
+    def set_layer_visible(self, layer_id: str, visible: bool):
+        layer = self.layer_by_id(layer_id)
+        if layer is not None and layer.visible != visible:
+            layer.visible = visible
+            self._redraw_layers()
+            self.layers_changed.emit()
+
+    def rename_layer(self, layer_id: str, name: str):
+        layer = self.layer_by_id(layer_id)
+        if layer is not None and name and layer.name != name:
+            layer.name = name
+            self._redraw_layers()
+            self.layers_changed.emit()
+
+    def clear_layers(self):
+        self.layers = []
+        self._redraw_layers()
+        self.layers_changed.emit()
+
+    def _redraw_layers(self):
+        for item in self._lane_items:
+            self.plot_widget.removeItem(item)
+        self._lane_items.clear()
+        visible = [lay for lay in self.layers if lay.visible]
+        if not visible:
+            return
+        lane_h = (LANE_TOP - LANE_BOTTOM) / len(visible)
+        for k, layer in enumerate(visible):
+            for side, (row, _) in SIDES.items():
+                y0 = row + LANE_BOTTOM + k * lane_h
+                lane = MethodLayerLaneItem(layer, side, y0, y0 + lane_h * 0.9, self.playback_engine)
+                lane.sigContextMenu.connect(self._on_lane_context_menu)
+                lane.sigJump.connect(self._jump_to)
+                self.plot_widget.addItem(lane, ignoreBounds=True)
+                self._lane_items.append(lane)
+
+    def _jump_to(self, toa_s: float):
+        self.playback_engine.pause()
+        self.playback_engine.set_time(toa_s)
+
+    def accept_layer_events(
+        self,
+        layer: MethodLayer,
+        events: Optional[List[DetectedEvent]] = None,
+        start_toa_s: Optional[float] = None,
+        end_toa_s: Optional[float] = None,
+        sides: Optional[Tuple[str, ...]] = None,
+        duplicate_tolerance_s: float = 0.03,
+    ) -> Tuple[int, int]:
+        """Copy detected events into the manual annotations, tagged with their origin.
+        Events within duplicate_tolerance_s of a manual event of the same side and type are skipped.
+        Returns (accepted, skipped)."""
+        candidates = events if events is not None else layer.events
+        source = accepted_source(layer)
+        accepted = skipped = 0
+        for det in candidates:
+            if start_toa_s is not None and det.toa_s < start_toa_s:
+                continue
+            if end_toa_s is not None and det.toa_s > end_toa_s:
+                continue
+            if sides is not None and det.side not in sides:
+                continue
+            if any(ev.side == det.side and ev.event_type == det.event_type
+                   and abs(ev.toa_s - det.toa_s) <= duplicate_tolerance_s for ev in self._events):
+                skipped += 1
+                continue
+            self.add_event(det.event_type, det.side, det.toa_s, source=source)
+            accepted += 1
+        self._update_banner(f'Accepted {accepted} events from {layer.name}'
+                            + (f' ({skipped} already annotated)' if skipped else '') + '. ')
+        return accepted, skipped
+
+    def visible_range(self) -> Tuple[float, float]:
+        """Visible part of the timeline in absolute ToA."""
+        x_lo, x_hi = self.plot_widget.getViewBox().viewRange()[0]
+        t0 = self.playback_engine.min_toa_s
+        return t0 + max(0.0, x_lo), t0 + min(self.playback_engine.duration_s, x_hi)
+
+    def _on_lane_context_menu(self, lane: MethodLayerLaneItem, hit: Optional[DetectedEvent], screen_pos):
+        layer = lane.layer
+        menu = QtWidgets.QMenu(self)
+        title = menu.addAction(f'{layer.name} · {SIDES[lane.side][1]}')
+        title.setEnabled(False)
+        menu.addSeparator()
+        if hit is not None:
+            short = EVENT_TYPES[hit.event_type][0]
+            rel = format_relative_time(hit.toa_s - self.playback_engine.min_toa_s)
+            menu.addAction(f'Accept this {short} ({rel})').triggered.connect(
+                lambda: self.accept_layer_events(layer, events=[hit]))
+            menu.addAction(f'Jump to this {short}').triggered.connect(lambda: self._jump_to(hit.toa_s))
+            menu.addSeparator()
+        activity = self.current_activity()
+        if activity is not None:
+            for sides, label in ((None, 'both feet'), ((lane.side,), SIDES[lane.side][1].lower() + ' foot')):
+                menu.addAction(f'Accept all in current activity ({activity.label}, {label})').triggered.connect(
+                    lambda _=False, sd=sides, a=activity: self.accept_layer_events(
+                        layer, start_toa_s=a.start_toa_s, end_toa_s=a.end_toa_s, sides=sd))
+        lo, hi = self.visible_range()
+        menu.addAction('Accept all in visible range').triggered.connect(
+            lambda: self.accept_layer_events(layer, start_toa_s=lo, end_toa_s=hi))
+        menu.addSeparator()
+        menu.addAction('Hide layer').triggered.connect(lambda: self.set_layer_visible(layer.layer_id, False))
+        menu.exec(screen_pos)
 
     def jump_to_adjacent_event(self, direction: int):
         """Move the scrubber to the previous (direction < 0) or next (> 0) gait event."""
@@ -572,6 +839,21 @@ class GaitEventTimelineDock(QtWidgets.QDockWidget):
             text.setZValue(-9)
             self.plot_widget.addItem(text, ignoreBounds=True)
             self._activity_items += [band, text]
+
+    @property
+    def activities(self) -> List[ActivitySegment]:
+        return list(self._activities)
+
+    @property
+    def activity_filter_label(self) -> Optional[str]:
+        """Label selected in the activity filter, or None for all activities."""
+        label = self.activity_filter_combo.currentText()
+        return None if label == _ALL_ACTIVITIES else label
+
+    def current_activity(self) -> Optional[ActivitySegment]:
+        """Activity (matching the filter) containing the playhead, if any."""
+        cur = self.playback_engine.current_toa_s
+        return next((s for s in self._filtered_activities() if s.start_toa_s <= cur <= s.end_toa_s), None)
 
     def _filtered_activities(self) -> List[ActivitySegment]:
         label = self.activity_filter_combo.currentText()
@@ -674,11 +956,22 @@ class GaitEventTimelineDock(QtWidgets.QDockWidget):
             marker.setValue(scrub)
         self._on_marker_moved(marker)
 
+    def _mark_corrected(self, ev: GaitEvent):
+        """An event taken over from a method layer was edited by hand."""
+        new_source = corrected_source(ev.source)
+        if new_source != ev.source:
+            ev.source = new_source
+            if ev.marker is not None:
+                ev.marker.set_source(new_source)
+
     def _on_marker_moved(self, marker: GaitEventMarkerItem):
         ev = self._event_for(marker)
         if ev is not None:
-            ev.toa_s = self.playback_engine.min_toa_s + marker.rel_s
-            self.events_changed.emit()
+            new_toa = self.playback_engine.min_toa_s + marker.rel_s
+            if abs(new_toa - ev.toa_s) > 1e-6:
+                ev.toa_s = new_toa
+                self._mark_corrected(ev)
+                self.events_changed.emit()
         self._update_banner()
 
     def _on_marker_context_menu(self, marker: GaitEventMarkerItem, screen_pos: QtCore.QPoint):
@@ -703,6 +996,7 @@ class GaitEventTimelineDock(QtWidgets.QDockWidget):
             return
         ev.side = side
         marker.set_side(side)
+        self._mark_corrected(ev)
         self.events_changed.emit()
         self._on_marker_selected(marker)
 
@@ -712,6 +1006,7 @@ class GaitEventTimelineDock(QtWidgets.QDockWidget):
             return
         ev.event_type = event_type
         marker.set_event_type(event_type)
+        self._mark_corrected(ev)
         self.events_changed.emit()
         self._on_marker_selected(marker)
 
@@ -738,8 +1033,10 @@ class GaitEventTimelineDock(QtWidgets.QDockWidget):
         if self._selected is not None:
             m = self._selected
             drag = ' [DRAG ENABLED]' if m.is_active else ''
+            kind = source_kind(m.source)
+            origin = '' if kind == SOURCE_MANUAL else f' [{SOURCE_DESCRIPTION[kind]} {m.source.split(":", 2)[-1]}]'
             self.selection_banner.setText(
-                f'{prefix}Selected: {SIDES[m.side][1]} {EVENT_TYPES[m.event_type][1]}{drag} '
+                f'{prefix}Selected: {SIDES[m.side][1]} {EVENT_TYPES[m.event_type][1]}{drag}{origin} '
                 f'@ {format_relative_time(m.rel_s)}  ||  {counts}'
             )
         elif self._events:
@@ -762,7 +1059,9 @@ class GaitEventTimelineDock(QtWidgets.QDockWidget):
             return
 
         # A marker under (or near) the cursor accepts the click before this scene-level signal fires.
-        if event.isAccepted() and isinstance(getattr(event, 'currentItem', None), GaitEventMarkerItem):
+        if event.isAccepted() and isinstance(
+            getattr(event, 'currentItem', None), (GaitEventMarkerItem, MethodLayerLaneItem)
+        ):
             return
 
         self._deselect()
@@ -809,6 +1108,8 @@ class GaitEventTimelineDock(QtWidgets.QDockWidget):
                 ev.marker.setVisible(in_range)
         if self._activities:
             self._redraw_activities()
+        for lane in self._lane_items:
+            lane.refresh_range()
 
     def _on_playback_state_changed(self, is_playing: bool):
         self.btn_play.setText('⏸ Pause' if is_playing else '▶ Play')
@@ -841,6 +1142,7 @@ class GaitEventTimelineDock(QtWidgets.QDockWidget):
                 ('side', 'S8'),
                 ('toa_s', np.float64),
                 ('rel_s', np.float64),
+                ('source', h5py.string_dtype('utf-8')),
             ]
         )
         arr = np.zeros(len(events), dtype=dtype)
@@ -851,6 +1153,7 @@ class GaitEventTimelineDock(QtWidgets.QDockWidget):
             arr[i]['side'] = ev.side.encode('utf-8')
             arr[i]['toa_s'] = ev.toa_s
             arr[i]['rel_s'] = ev.toa_s - t0
+            arr[i]['source'] = ev.source
 
         tmp_path = f'{file_path}.tmp'
         with h5py.File(tmp_path, 'w') as hdf5:
@@ -858,6 +1161,8 @@ class GaitEventTimelineDock(QtWidgets.QDockWidget):
             ds.attrs['total_events'] = len(events)
             ds.attrs['session_start_toa_s'] = t0
             ds.attrs['saved_timestamp'] = time.strftime('%Y-%m-%d %H:%M:%S')
+            ds.attrs['source_values'] = 'manual | accepted:<layer id>:<layer name> | corrected:<layer id>:<layer name>'
+            write_layers(hdf5, self.layers, t0)
         os.replace(tmp_path, file_path)
 
         self.events_file_path = file_path
@@ -866,8 +1171,8 @@ class GaitEventTimelineDock(QtWidgets.QDockWidget):
 
     def _on_save_hdf5(self):
         """Save gait events as an HDF5 compound dataset 'gait_events', sorted by time."""
-        if not self._events:
-            QtWidgets.QMessageBox.warning(self, 'No Gait Events', 'There are no gait events to save.')
+        if not self._events and not self.layers:
+            QtWidgets.QMessageBox.warning(self, 'No Gait Events', 'There are no gait events or method layers to save.')
             return
 
         default_path = self.events_file_path or 'gait_events.hdf5'
@@ -879,7 +1184,8 @@ class GaitEventTimelineDock(QtWidgets.QDockWidget):
 
         try:
             n = self.save_events(file_path)
-            QtWidgets.QMessageBox.information(self, 'Saved', f'Saved {n} gait events to {file_path}.')
+            layers = f' and {len(self.layers)} method layers' if self.layers else ''
+            QtWidgets.QMessageBox.information(self, 'Saved', f'Saved {n} gait events{layers} to {file_path}.')
         except Exception as e:
             QtWidgets.QMessageBox.critical(self, 'Save Error', f'Failed to save gait events: {e}')
 
@@ -890,8 +1196,10 @@ class GaitEventTimelineDock(QtWidgets.QDockWidget):
             if 'gait_events' not in hdf5:
                 raise KeyError("No 'gait_events' dataset found")
             data = hdf5['gait_events'][:]
+            layers = read_layers(hdf5)
 
         self.clear_events()
+        has_source = 'source' in (data.dtype.names or ())
         skipped = 0
         for row in data:
             event_type = row['event'].decode('utf-8') if isinstance(row['event'], bytes) else str(row['event'])
@@ -900,7 +1208,14 @@ class GaitEventTimelineDock(QtWidgets.QDockWidget):
             if event_type not in EVENT_TYPES or side not in SIDES:
                 skipped += 1
                 continue
-            self.add_event(event_type, side, float(row['toa_s']))
+            source = SOURCE_MANUAL
+            if has_source:
+                raw = row['source']
+                source = (raw.decode('utf-8') if isinstance(raw, bytes) else str(raw)) or SOURCE_MANUAL
+            self.add_event(event_type, side, float(row['toa_s']), source=source)
+        self.layers = layers
+        self._redraw_layers()
+        self.layers_changed.emit()
         self._update_banner()
         # Saving defaults back to the file the events came from
         self.events_file_path = file_path
