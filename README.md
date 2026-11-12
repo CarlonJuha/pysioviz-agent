@@ -92,6 +92,16 @@ uv sync --extra gaitmap-mad    # also gaitmap_mad (AGPL-3.0): Barth DTW strides 
 
 `gaitmap_mad` is licensed AGPL-3.0; distributing PysioViz bundled with it requires an AGPL-compatible license.
 
+#### Trained gait event CNN
+`scripts/train_gait_cnn.py` trains a tiny 1D CNN (about 14k parameters, ensemble of 5) on a session's manual annotations: per foot it sees the foot IMU, the lower leg gyroscope and hip flexion at 60 Hz and outputs IC / TC probabilities whose peaks are the events. Activities are grouped into task executions; for tasks annotated in more than one execution, `--leave-out second` (default) holds the later executions out as a test set and reports accuracy against the manual events, next to the hip angle and Herzer methods. `--leave-out none` trains on all annotated executions. The model is exported to `<session>/gait_models/*.npz` and runs in the **Gait CNN (trained model)** method with numpy only.
+
+```bash
+uv sync --extra cnn-train      # PyTorch, only needed for training
+uv run python scripts/train_gait_cnn.py --session <session dir> --leave-out none
+```
+
+The detection methods time Xsens samples by the MVN sampling clock (plus a constant offset) instead of their arrival time: Xsens arrival latency can grow during a recording (about 50 ms over 11 minutes in one session), which would make Xsens-based events drift late relative to the videos.
+
 ### FFmpeg
 To process video files, you will have to install [FFmpeg](https://ffmpeg.org/).
 

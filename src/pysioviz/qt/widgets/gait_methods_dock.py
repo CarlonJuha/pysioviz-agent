@@ -93,6 +93,30 @@ def _compact_form(form: QtWidgets.QFormLayout, label_above: bool = False):
     form.setLabelAlignment(QtCore.Qt.AlignmentFlag.AlignLeft)
 
 
+class FileField(QtWidgets.QWidget):
+    """Line edit with a browse button, for file parameters."""
+
+    def __init__(self, value: str, file_filter: str = 'Model files (*.npz)', parent=None):
+        super().__init__(parent)
+        row = QtWidgets.QHBoxLayout(self)
+        row.setContentsMargins(0, 0, 0, 0)
+        self.edit = QtWidgets.QLineEdit(value)
+        self.edit.setPlaceholderText('automatic')
+        row.addWidget(self.edit, stretch=1)
+        btn = QtWidgets.QPushButton('…')
+        btn.setFixedWidth(28)
+        btn.clicked.connect(lambda: self._browse(file_filter))
+        row.addWidget(btn)
+
+    def _browse(self, file_filter: str):
+        path, _ = QtWidgets.QFileDialog.getOpenFileName(self, 'Select File', self.edit.text(), file_filter)
+        if path:
+            self.edit.setText(path)
+
+    def value(self) -> str:
+        return self.edit.text().strip()
+
+
 class ParamForm(QtWidgets.QWidget):
     """Form fields generated from a method's ParamSpecs."""
 
@@ -111,7 +135,9 @@ class ParamForm(QtWidgets.QWidget):
         values = values or {}
         for spec in specs:
             value = values.get(spec.key, spec.default)
-            if spec.kind == 'choice':
+            if spec.kind == 'file':
+                w = FileField(str(value or ''))
+            elif spec.kind == 'choice':
                 w = QtWidgets.QComboBox()
                 for v, label in spec.choices:
                     w.addItem(label, v)

@@ -21,6 +21,7 @@ GRAVITY = 9.81
 
 FOOT_SEGMENT = {'left': 'Left Foot', 'right': 'Right Foot'}
 UPPER_LEG_SEGMENT = {'left': 'Left Upper Leg', 'right': 'Right Upper Leg'}
+LOWER_LEG_SEGMENT = {'left': 'Left Lower Leg', 'right': 'Right Lower Leg'}
 PELVIS_SEGMENT = 'Pelvis'
 
 FSF_COLUMNS = ('acc_x', 'acc_y', 'acc_z', 'gyr_x', 'gyr_y', 'gyr_z')
@@ -117,8 +118,13 @@ def valid_runs(valid: np.ndarray, min_len: int = 1) -> List[Tuple[int, int]]:
 class XsensGaitData:
     """Lazy reader for the Xsens streams used by the gait detection methods."""
 
-    def __init__(self, path: str):
+    def __init__(self, path: str, time_base: str = 'sampling'):
+        """time_base: 'sampling' (MVN sampling clock + constant offset, default) or 'arrival'
+        (de-jittered arrival times); see _group_toa."""
+        if time_base not in ('sampling', 'arrival'):
+            raise ValueError(f'Unknown time base {time_base!r}')
         self.path = path
+        self.time_base = time_base
         self._file = h5py.File(path, 'r')
         self._root = self._file['mvn-analyze'] if 'mvn-analyze' in self._file else self._file
         self._cache: Dict[str, object] = {}
@@ -157,7 +163,15 @@ class XsensGaitData:
         return np.where(rows >= 0, clock_time[np.maximum(rows, 0)], np.nan)
 
     def _group_toa(self, group_name: str) -> np.ndarray:
-        """De-jittered ToA per sample: arrival times fitted linearly against the MVN sampling clock."""
+        """ToA per sample on the session clock.
+
+        time_base 'sampling' (default): the MVN sampling clock shifted by a constant offset, the
+        arrival latency at the start of the recording. Xsens data can reach the PC with a latency
+        that keeps growing during a recording (about 50 ms over 11 minutes has been observed), so
+        arrival times drift late relative to the cameras, whose latency is stable.
+        time_base 'arrival': arrival times, de-jittered by a linear fit against the sampling clock
+        (keeps any latency drift).
+        """
         key = f'toa:{group_name}'
         if key not in self._cache:
             grp = self._root[group_name]
@@ -167,12 +181,38 @@ class XsensGaitData:
             if timecode is not None:
                 ok = np.isfinite(timecode) & np.isfinite(arrival)
                 if ok.sum() > 10 and np.ptp(timecode[ok]) > 0:
-                    slope, _ = np.polyfit(timecode[ok], arrival[ok], 1)
-                    # Median offset: robust to samples that arrived late
-                    offset = float(np.median(arrival[ok] - slope * timecode[ok]))
-                    toa = np.where(ok, offset + slope * np.nan_to_num(timecode), arrival)
+                    if self.time_base == 'sampling':
+                        offset = self._clock_offset()
+                        toa = np.where(ok, np.nan_to_num(timecode) + offset, arrival)
+                    else:
+                        slope, _ = np.polyfit(timecode[ok], arrival[ok], 1)
+                        # Median offset: robust to samples that arrived late
+                        offset = float(np.median(arrival[ok] - slope * timecode[ok]))
+                        toa = np.where(ok, offset + slope * np.nan_to_num(timecode), arrival)
             self._cache[key] = toa
         return self._cache[key]  # type: ignore[return-value]
+
+    def _clock_offset(self, window_s: float = 60.0) -> float:
+        """Session time minus MVN sampling time: the low (5th percentile) arrival latency over the
+        first `window_s` seconds, before any latency build-up."""
+        if 'clock_offset' not in self._cache:
+            clock = self._root['xsens-time']
+            ts = clock['timestamp_s'][:, 0].astype(np.float64)
+            arrival = clock['process_time_s'][:, 0].astype(np.float64)
+            ok = np.isfinite(ts) & np.isfinite(arrival)
+            ts, arrival = ts[ok], arrival[ok]
+            first = ts <= ts[0] + window_s
+            self._cache['clock_offset'] = float(np.percentile(arrival[first] - ts[first], 5))
+        return float(self._cache['clock_offset'])  # type: ignore[arg-type]
+
+    def latency_drift_s(self) -> Optional[float]:
+        """Growth of the Xsens arrival latency from the start to the end of the recording (s), or None."""
+        if 'xsens-time' not in self._root or 'timestamp_s' not in self._root['xsens-time']:
+            return None
+        clock = self._root['xsens-time']
+        lat = clock['process_time_s'][:, 0] - clock['timestamp_s'][:, 0]
+        n = max(1, min(len(lat) // 10, 3600))
+        return float(np.median(lat[-n:]) - np.median(lat[:n]))
 
     @property
     def sampling_rate_hz(self) -> float:
@@ -222,10 +262,14 @@ class XsensGaitData:
         Returns (data (N, 6) acc_x..gyr_z in m/s^2 and deg/s, valid (N,) bool). Samples where the
         tracker reported nothing (all zeros, e.g. a wireless dropout) are marked invalid.
         """
-        key = f'fsf:{side}'
+        return self.segment_imu(FOOT_SEGMENT[side])
+
+    def segment_imu(self, seg: str) -> Tuple[np.ndarray, np.ndarray]:
+        """IMU of the motion tracker on segment `seg` (e.g. 'Left Lower Leg'), rotated into that
+        segment's anatomical frame (X forward, Y left, Z up along the segment). Same layout as foot_imu_fsf."""
+        key = f'seg_imu:{seg}'
         if key not in self._cache:
             mt = self._root['xsens-motion-trackers']
-            seg = FOOT_SEGMENT[side]
             i_mt = self._segment_index('xsens-motion-trackers', 'acceleration', seg)
             i_pose = self._segment_index('xsens-pose', 'quaternion', seg)
 
@@ -279,6 +323,12 @@ class XsensGaitData:
             valid = (np.linalg.norm(q_pelvis, axis=1) > 0.5) & (np.linalg.norm(q_thigh, axis=1) > 0.5)
             self._cache[key] = (self._group_toa('xsens-pose'), angle, valid)
         return self._cache[key]  # type: ignore[return-value]
+
+    def hip_flexion_on_trackers(self, side: str) -> Tuple[np.ndarray, np.ndarray]:
+        """Hip flexion (deg) and valid mask resampled onto the motion tracker samples (time base toa_s)."""
+        _, angle, valid = self.hip_flexion_deg(side)
+        rows = self._pose_rows_for_trackers()
+        return angle[rows], valid[rows]
 
 
 def find_mvn_file(session_dir: str) -> Optional[str]:

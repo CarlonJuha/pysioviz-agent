@@ -68,6 +68,11 @@ gaitmap-mad = [
   "gaitmap_mad>=2.6; python_version >= '3.9'",
 ]
 
+# Training the gait event CNN (scripts/train_gait_cnn.py); running a trained model needs only numpy.
+cnn-train = [
+  "torch>=2.2; python_version >= '3.9'",
+]
+
 [project.scripts]
 pysioviz = "pysioviz.main:main"
 pysioviz-gait = "pysioviz.gait:main"

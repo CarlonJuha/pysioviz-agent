@@ -25,7 +25,7 @@ class ParamSpec:
     key: str
     label: str
     default: Any
-    kind: str = 'float'  # 'float' | 'int' | 'bool' | 'choice'
+    kind: str = 'float'  # 'float' | 'int' | 'bool' | 'choice' | 'file'
     minimum: Optional[float] = None
     maximum: Optional[float] = None
     step: Optional[float] = None
