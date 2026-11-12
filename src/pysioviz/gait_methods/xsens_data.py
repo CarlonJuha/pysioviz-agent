@@ -330,6 +330,41 @@ class XsensGaitData:
         rows = self._pose_rows_for_trackers()
         return angle[rows], valid[rows]
 
+    # ------------------------------------------------------- segment positions
+
+    def segment_position_m(self, segment: str) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Global position of a segment origin in metres (Z up), on the pose time base.
+        Returns (toa_s, position (N, 3), valid)."""
+        key = f'pos:{segment}'
+        if key not in self._cache:
+            pos_ds = self._root['xsens-pose/position']
+            i = self._segment_index('xsens-pose', 'position', segment)
+            pos = pos_ds[:, i, :].astype(np.float64) * self._position_scale()
+            valid = np.all(np.isfinite(pos), axis=1) & np.any(np.abs(pos) > 1e-9, axis=1)
+            self._cache[key] = (self._group_toa('xsens-pose'), pos, valid)
+        return self._cache[key]  # type: ignore[return-value]
+
+    def _position_scale(self) -> float:
+        """Metres per stored position unit. The 'Units' attribute is not reliable (recordings labelled
+        'cm' hold metres), so the unit is inferred from the pelvis height (about 1 m above the ground)."""
+        if 'pos_scale' not in self._cache:
+            pos_ds = self._root['xsens-pose/position']
+            i = self._segment_index('xsens-pose', 'position', PELVIS_SEGMENT)
+            z = pos_ds[: min(len(pos_ds), 6000), i, 2]
+            height = float(np.median(np.abs(z[np.isfinite(z) & (z != 0)]))) if np.any(z != 0) else 1.0
+            # ~1 -> metres, ~100 -> centimetres, ~1000 -> millimetres
+            self._cache['pos_scale'] = 1.0 if height < 5 else (0.01 if height < 500 else 0.001)
+        return float(self._cache['pos_scale'])  # type: ignore[arg-type]
+
+    def pelvis_heading(self) -> np.ndarray:
+        """(N, 2) unit horizontal forward direction of the pelvis (its X axis) on the pose time base."""
+        if 'heading' not in self._cache:
+            i = self._segment_index('xsens-pose', 'quaternion', PELVIS_SEGMENT)
+            fwd = quat_wxyz_to_matrix(self._root['xsens-pose/quaternion'][:, i, :])[:, :2, 0]
+            norm = np.linalg.norm(fwd, axis=1, keepdims=True)
+            self._cache['heading'] = fwd / np.where(norm > 1e-9, norm, 1.0)
+        return self._cache['heading']  # type: ignore[return-value]
+
 
 def find_mvn_file(session_dir: str) -> Optional[str]:
     """Path of the Xsens MVN HDF5 file in a session folder, if present."""

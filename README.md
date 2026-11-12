@@ -73,6 +73,7 @@ The **Auto Annotation** pane (tabbed with Notes; **Gait → Auto Annotation Pane
 | Method | Input | Events | Needs |
 | --- | --- | --- | --- |
 | Xsens hip angle extrema | Hip flexion from pelvis and upper leg orientations | IC at max flexion, TC at max extension (+ offsets) | — |
+| Xsens leg separation | Fore-aft distance between the legs along the pelvis heading (ankles for IC, toes for TC) | At its extrema: IC of the leading leg, TC of the trailing leg (+ offsets) | — |
 | gaitmap ZUPT stance | Foot IMU, gaitmap Norm / ARED / SHOE ZUPT detector | IC / TC at stance start / end, stance bars | `gaitmap` |
 | gaitmap Herzer events | Foot IMU, strides from ZUPT stance ends (or Barth DTW) | IC, TC | `gaitmap` |
 | gaitmap Rampp events | Foot IMU, Barth DTW strides | IC, TC | `gaitmap_mad` |
