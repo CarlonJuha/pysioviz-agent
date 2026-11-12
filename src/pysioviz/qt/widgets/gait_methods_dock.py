@@ -634,11 +634,14 @@ class CompareDialog(QtWidgets.QDialog):
 
         form.addWidget(QtWidgets.QLabel('Compare in'))
         self.scope = QtWidgets.QComboBox()
+        self.scope.addItem('Annotated part of activities', 'annotated')
         self.scope.addItem('Activities containing reference events', 'activities')
         self.scope.addItem('Span of the reference events', 'span')
         self.scope.addItem('Whole recording', 'all')
         self.scope.setToolTip('Only events in these ranges are compared, so unannotated parts of the recording '
-                              'do not count as false positives.')
+                              'do not count as false positives. "Annotated part of activities" clips each activity '
+                              'to its first and last reference event (+ tolerance): steps before or after the '
+                              'annotated part of an activity are often left unannotated.')
         form.addWidget(self.scope)
 
         form.addWidget(QtWidgets.QLabel('Group by'))
@@ -709,13 +712,25 @@ class CompareDialog(QtWidgets.QDialog):
         kinds = self.reference.currentData()
         return [(ev.event_type, ev.side, ev.toa_s) for ev in self.timeline.events if source_kind(ev.source) in kinds]
 
+    @staticmethod
+    def _annotated_part(activity, times: np.ndarray, tol: float) -> Optional[TimeRange]:
+        """First to last reference event inside the activity (+ tolerance), or None if it has none."""
+        inside = times[(times >= activity.start_toa_s) & (times <= activity.end_toa_s)]
+        if not len(inside):
+            return None
+        return float(inside.min()) - tol, float(inside.max()) + tol
+
     def _ranges(self, reference) -> Tuple[Optional[List[TimeRange]], str]:
         scope = self.scope.currentData()
         if scope == 'all' or not reference:
             return None, 'whole recording'
         times = np.array([t for _, _, t in reference])
         tol = self.tolerance.value() / 1000.0
-        if scope == 'activities' and self.timeline.activities:
+        if scope == 'annotated' and self.timeline.activities:
+            parts = [p for p in (self._annotated_part(a, times, tol) for a in self.timeline.activities) if p]
+            if parts:
+                return merge_ranges(parts), f'annotated part of {len(parts)} activities'
+        if scope in ('activities', 'annotated') and self.timeline.activities:
             acts = [a for a in self.timeline.activities if np.any((times >= a.start_toa_s) & (times <= a.end_toa_s))]
             if acts:
                 return merge_ranges([(a.start_toa_s, a.end_toa_s) for a in acts]), \
@@ -736,6 +751,19 @@ class CompareDialog(QtWidgets.QDialog):
         acts = self.timeline.activities
         scope = self.scope.currentData()
         times = np.array([t for _, _, t in reference]) if reference else np.array([])
+        tol = self.tolerance.value() / 1000.0
+        if scope == 'annotated' and len(times):
+            out = []
+            for label in dict.fromkeys(a.label for a in acts):
+                parts = [p for p in (self._annotated_part(a, times, tol) for a in acts if a.label == label) if p]
+                if not parts:
+                    continue
+                ranges = merge_ranges(parts)
+                inside = np.zeros(len(times), dtype=bool)
+                for lo, hi in ranges:
+                    inside |= (times >= lo) & (times <= hi)
+                out.append((label, ranges, int(inside.sum())))
+            return sorted(out, key=lambda x: (-x[2], x[0]))
         if scope == 'activities' and len(times):
             acts = [a for a in acts if np.any((times >= a.start_toa_s) & (times <= a.end_toa_s))]
         elif scope == 'span' and len(times):

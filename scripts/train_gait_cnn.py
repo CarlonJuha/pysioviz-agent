@@ -8,6 +8,10 @@ containing manual gait events are the annotated data. For tasks annotated in mor
 on all other annotated executions; --leave-out first does the opposite; --leave-out none trains on
 everything (for a model to annotate the rest of the session).
 
+Annotators usually mark the steps of the task itself and skip transition steps before and after it,
+so the loss and the scoring only cover each execution's annotated span: from its first to its last
+manual event (+- --span-pad-s). Signal around the span is still used as network context.
+
 Only manual and corrected events are used as targets (events accepted unchanged from a method layer
 are copies of an algorithm). The model, its input normalisation and the split are exported to an .npz
 file that the PysioViz-Gait "Gait CNN (trained model)" method runs with numpy.
@@ -64,6 +68,11 @@ class Execution:
     @property
     def name(self) -> str:
         return f'{self.task} #{self.ordinal}'
+
+    def annotated_span(self, pad_s: float) -> Tuple[float, float]:
+        """First to last manual event of the execution, padded."""
+        times = [t for _, _, t in self.events]
+        return min(times) - pad_s, max(times) + pad_s
 
 
 def _decode(v) -> str:
@@ -251,6 +260,11 @@ def ranges_of(executions: List[Execution], margin_s: float) -> List[Tuple[float,
     return merge_ranges([(e.start_toa_s - margin_s, e.end_toa_s + margin_s) for e in executions])
 
 
+def spans_of(executions: List[Execution], pad_s: float) -> List[Tuple[float, float]]:
+    """Annotated spans (first to last manual event) of the executions."""
+    return merge_ranges([e.annotated_span(pad_s) for e in executions if e.events])
+
+
 def summary_line(name: str, stats) -> str:
     s = stats[-1]  # overall row
     ic = next(x for x in stats if x.event_type == 'initial_contact' and x.side == 'both')
@@ -277,7 +291,9 @@ def main():
                     help="Input channels: 'basic' (foot IMU, shank gyroscope, hip flexion) or 'all_imus' "
                          '(all seven Xsens trackers + both hip angles)')
     ap.add_argument('--gap-s', type=float, default=20.0, help='Gap that separates task executions')
-    ap.add_argument('--margin-s', type=float, default=1.0, help='Margin around executions for events and loss')
+    ap.add_argument('--margin-s', type=float, default=1.0, help='Margin around executions for assigning events')
+    ap.add_argument('--span-pad-s', type=float, default=0.15,
+                    help='Padding around the first / last manual event of an execution for the loss and scoring')
     ap.add_argument('--members', type=int, default=5, help='Ensemble size (models with different seeds)')
     ap.add_argument('--steps', type=int, default=1500)
     ap.add_argument('--batch', type=int, default=32)
@@ -329,7 +345,7 @@ def main():
 
     blocks = []
     for e in train:
-        i0, i1 = data.index_range(e.start_toa_s, e.end_toa_s, margin_s=args.margin_s)
+        i0, i1 = data.index_range(*e.annotated_span(args.span_pad_s))
         for side in SIDES:
             blocks.append((side, i0, i1))
     train_mask_all = np.concatenate([valid[s][b0:b1] for s, b0, b1 in blocks])
@@ -374,13 +390,16 @@ def main():
 
     # Threshold tuning on the training executions (in-sample)
     min_dist = int(round(args.min_distance_s * fs))
-    train_ranges = ranges_of(train, args.margin_s)
-    best = (0.5, -1.0)
+    train_ranges = spans_of(train, args.span_pad_s)
+    scores = []
     for thr in np.arange(0.2, 0.81, 0.05):
         det = predict_ranges(np_model, data, feats_raw, valid, train_ranges, float(thr), min_dist)
         f1 = compare_events(train_events, det, args.tolerance_s, train_ranges)[-1].f1
-        if np.isfinite(f1) and f1 > best[1]:
-            best = (float(thr), f1)
+        scores.append((float(thr), f1 if np.isfinite(f1) else 0.0))
+    # In-sample F1 often plateaus; take the middle of the near-best thresholds rather than an end of it
+    top = max(f1 for _, f1 in scores)
+    plateau = [thr for thr, f1 in scores if f1 >= top - 0.005]
+    best = (plateau[len(plateau) // 2], top)
     meta['threshold'] = round(best[0], 3)
     np.savez(out, meta_json=json.dumps(meta), **arrays)
     np_model = GaitCnnModel(str(out))
@@ -390,8 +409,10 @@ def main():
         print('\nNo held-out executions (all annotated data used for training).')
         return
 
-    # Evaluation on the held-out executions, with the hand-crafted methods as baselines
+    # Evaluation on the held-out executions, with the hand-crafted methods as baselines. Detections are
+    # made over the whole executions; scoring covers the annotated spans (and, for reference, everything).
     test_ranges = ranges_of(test, args.margin_s)
+    test_spans = spans_of(test, args.span_pad_s)
     reference = [ev for e in test for ev in e.events]
     results = [('Gait CNN', predict_ranges(np_model, data, feats_raw, valid, test_ranges,
                                            np_model.threshold, min_dist))]
@@ -405,15 +426,21 @@ def main():
             res = method.run(data, params, ranges=test_ranges)
             results.append((name, [(e.event_type, e.side, e.toa_s) for e in res.events]))
 
-    print(f'\nHeld-out executions ({", ".join(e.name for e in test)}), tolerance {args.tolerance_s * 1000:.0f} ms:')
+    print(f'\nHeld-out executions ({", ".join(e.name for e in test)}), tolerance {args.tolerance_s * 1000:.0f} ms, '
+          f'scored in the annotated spans:')
     rows = []
+    for name, det in results:
+        stats = compare_events(reference, det, args.tolerance_s, test_spans)
+        print('  ' + summary_line(name, stats))
+        rows.append((name, 'annotated spans', stats))
+    print(f'\nSame, scored over the whole executions (+-{args.margin_s:g} s; unannotated steps count as false positives):')
     for name, det in results:
         stats = compare_events(reference, det, args.tolerance_s, test_ranges)
         print('  ' + summary_line(name, stats))
-        rows.append((name, 'all held-out', stats))
-    print('\nPer held-out execution:')
+        rows.append((name, 'whole executions', stats))
+    print('\nPer held-out execution (annotated span):')
     for e in test:
-        rng = ranges_of([e], args.margin_s)
+        rng = spans_of([e], args.span_pad_s)
         for name, det in results:
             stats = compare_events(e.events, det, args.tolerance_s, rng)
             print('  ' + summary_line(f'{e.name} · {name}', stats))
