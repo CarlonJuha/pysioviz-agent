@@ -5,6 +5,9 @@ annotations, and compare method layers against the manual annotations.
 """
 
 import json
+from pathlib import Path
+import re
+import sys
 import time
 import traceback
 from typing import Any, Dict, List, Optional, Sequence, Tuple
@@ -13,7 +16,8 @@ import numpy as np
 from PyQt6 import QtCore, QtGui, QtWidgets
 
 from pysioviz.gait_methods import METHODS, GaitMethod, MethodResult, ParamSpec, XsensGaitData
-from pysioviz.gait_methods.base import INITIAL_CONTACT, TERMINAL_CONTACT, TimeRange, merge_ranges
+from pysioviz.gait_methods.base import INITIAL_CONTACT, TERMINAL_CONTACT, TimeRange, merge_ranges, module_available
+from pysioviz.gait_methods.cnn import find_models, model_summary
 from pysioviz.gait_methods.compare import STATS_HEADER, compare_events, stats_row, write_stats_csv
 from pysioviz.gait_methods.gaitmap_methods import gaitmap_versions
 from pysioviz.gait_methods.layers import (
@@ -196,6 +200,8 @@ class GaitMethodsDock(QtWidgets.QDockWidget):
         self._runner: Optional[MethodRunner] = None
         self._param_cache: Dict[str, Dict[str, Any]] = {}  # last used parameters per method
         self._run_context: Dict[str, Any] = {}
+        self._train_proc: Optional[QtCore.QProcess] = None
+        self._train_buffer = ''
         self._build_ui()
         # Deferred: layer edits are made from inside the tree's own itemChanged handler
         self.timeline.layers_changed.connect(lambda: QtCore.QTimer.singleShot(0, self._refresh_layers))
@@ -248,6 +254,33 @@ class GaitMethodsDock(QtWidgets.QDockWidget):
 
         self.param_form = ParamForm()
         dl.addWidget(self.param_form)
+
+        # Gait CNN only: which model will be used, and training a new one from this session's annotations
+        self.cnn_panel = QtWidgets.QWidget()
+        cp = QtWidgets.QVBoxLayout(self.cnn_panel)
+        cp.setContentsMargins(0, 4, 0, 4)
+        self.model_info = QtWidgets.QLabel()
+        self.model_info.setWordWrap(True)
+        self.model_info.setStyleSheet('color: #a3e635; font-size: 10px;')
+        cp.addWidget(self.model_info)
+        train_row = QtWidgets.QHBoxLayout()
+        self.btn_train = QtWidgets.QPushButton('🧠 Train new model')
+        self.btn_train.setToolTip('Train a model on all manual and corrected events of this session '
+                                  '(saves the annotations first). The newest model is used automatically.')
+        self.btn_train.clicked.connect(self._on_train)
+        train_row.addWidget(self.btn_train, stretch=1)
+        self.btn_cancel_train = QtWidgets.QPushButton('Cancel')
+        self.btn_cancel_train.setVisible(False)
+        self.btn_cancel_train.clicked.connect(self._on_cancel_train)
+        train_row.addWidget(self.btn_cancel_train)
+        cp.addLayout(train_row)
+        self.train_log = QtWidgets.QPlainTextEdit()
+        self.train_log.setReadOnly(True)
+        self.train_log.setMaximumHeight(130)
+        self.train_log.setStyleSheet('font-family: Consolas, monospace; font-size: 10px;')
+        self.train_log.setVisible(False)
+        cp.addWidget(self.train_log)
+        dl.addWidget(self.cnn_panel)
 
         btn_defaults = QtWidgets.QPushButton('Reset parameters')
         btn_defaults.clicked.connect(lambda: self._on_method_changed(reset=True))
@@ -343,6 +376,103 @@ class GaitMethodsDock(QtWidgets.QDockWidget):
 
     # ----------------------------------------------------------- source
 
+    # ----------------------------------------------------------- CNN training
+
+    def _session_dir(self) -> Optional[str]:
+        return str(Path(self.mvn_path).parent) if self.mvn_path else None
+
+    def _update_cnn_panel(self):
+        is_cnn = self._current_method().key == 'gait_cnn'
+        self.cnn_panel.setVisible(is_cnn)
+        if not is_cnn:
+            return
+        chosen = self.param_form.values().get('model_path') or next(iter(find_models(self._session_dir())), '')
+        if chosen and Path(chosen).exists():
+            try:
+                self.model_info.setText(f'Model: {model_summary(chosen)}')
+            except Exception as e:
+                self.model_info.setText(f'Model {Path(chosen).name} is unreadable: {e}')
+        else:
+            self.model_info.setText('No trained model for this session yet: train one below.')
+        has_torch = module_available('torch')
+        training = self._train_proc is not None
+        self.btn_train.setEnabled(has_torch and self._session_dir() is not None and not training)
+        self.btn_train.setToolTip(
+            'Train a model on all manual and corrected events of this session (saves the annotations first). '
+            'The newest model is used automatically.' if has_torch else
+            'Training needs PyTorch: run  uv sync --extra cnn-train  and restart the tool.')
+        self.btn_cancel_train.setVisible(training)
+
+    def _on_train(self):
+        session = self._session_dir()
+        if session is None or self._train_proc is not None:
+            return
+        if not module_available('torch'):
+            QtWidgets.QMessageBox.information(self, 'PyTorch Needed',
+                                              'Training needs PyTorch:\n\n    uv sync --extra cnn-train\n\n'
+                                              'then restart PysioViz-Gait.')
+            return
+        # Training reads the annotations from disk
+        timeline = self.timeline
+        events_path = timeline.events_file_path or str(Path(session) / 'gait_events.hdf5')
+        try:
+            if timeline.unsaved_changes or not Path(events_path).exists():
+                timeline.save_events(events_path)
+        except Exception as e:
+            QtWidgets.QMessageBox.critical(self, 'Save Error', f'Could not save the annotations before training: {e}')
+            return
+        n_events = sum(1 for ev in timeline.events if source_kind(ev.source) in (SOURCE_MANUAL, SOURCE_CORRECTED))
+
+        proc = QtCore.QProcess(self)
+        proc.setProcessChannelMode(QtCore.QProcess.ProcessChannelMode.MergedChannels)
+        proc.readyReadStandardOutput.connect(self._on_train_output)
+        proc.finished.connect(self._on_train_finished)
+        self._train_proc = proc
+        self._train_buffer = ''
+        self.train_log.clear()
+        self.train_log.setVisible(True)
+        self.train_log.appendPlainText(f'Training on {n_events} manual / corrected events from {events_path}')
+        self.status_label.setText('Training a new model… (a few minutes; you can keep annotating)')
+        args = ['-u', '-m', 'pysioviz.gait_methods.train_cnn', '--session', session, '--events', events_path,
+                '--leave-out', 'none']
+        proc.start(sys.executable, args)
+        self._update_cnn_panel()
+
+    def _on_train_output(self):
+        if self._train_proc is None:
+            return
+        self._train_buffer += bytes(self._train_proc.readAllStandardOutput()).decode('utf-8', errors='replace')
+        *lines, self._train_buffer = self._train_buffer.split('\n')
+        for line in lines:
+            line = line.rstrip()
+            if not line or 'Warning' in line or 'warn(' in line:
+                continue
+            self.train_log.appendPlainText(line)
+            m = re.search(r'seed (\d+) step (\d+)/(\d+)', line)
+            if m:
+                seed, step, total = (int(x) for x in m.groups())
+                done = (seed * total + step) / (5 * total)
+                self.status_label.setText(f'Training a new model… {min(done, 1.0) * 100:.0f}%')
+
+    def _on_train_finished(self, exit_code: int, _status=None):
+        self._on_train_output()
+        cancelled = self._train_proc is not None and self._train_proc.property('cancelled')
+        self._train_proc = None
+        if cancelled:
+            self.status_label.setText('Training cancelled.')
+        elif exit_code == 0:
+            newest = next(iter(find_models(self._session_dir())), '')
+            self.status_label.setText(f'New model trained: {Path(newest).name}. Run detection to use it.'
+                                      if newest else 'Training finished.')
+        else:
+            self.status_label.setText(f'Training failed (exit code {exit_code}); see the log.')
+        self._update_cnn_panel()
+
+    def _on_cancel_train(self):
+        if self._train_proc is not None:
+            self._train_proc.setProperty('cancelled', True)
+            self._train_proc.kill()
+
     def set_source(self, mvn_path: Optional[str]):
         self.mvn_path = mvn_path
         if not mvn_path:
@@ -358,6 +488,7 @@ class GaitMethodsDock(QtWidgets.QDockWidget):
                 self.mvn_path = None
                 self.source_label.setText(f'Xsens recording unusable: {e}')
         self._update_run_button()
+        self._update_cnn_panel()
 
     # ----------------------------------------------------------- method / params
 
@@ -370,7 +501,11 @@ class GaitMethodsDock(QtWidgets.QDockWidget):
         self.description_label.setText(method.description)
         values = None if reset else self._param_cache.get(method.key)
         self.param_form.set_specs(method.params, values)
+        field = self.param_form._fields.get('model_path')
+        if field is not None and isinstance(field[1], FileField):
+            field[1].edit.textChanged.connect(lambda _=None: self._update_cnn_panel())
         self._update_run_button()
+        self._update_cnn_panel()
 
     def _update_run_button(self):
         method = self._current_method()

@@ -12,7 +12,8 @@ and the pelvis is mirrored to the analysed side, so the left-foot input is the m
 right-foot input and one model serves both feet.
 
 The network outputs per-sample IC and TC probabilities; events are the peaks of these curves.
-Models are trained with scripts/train_gait_cnn.py (PyTorch) and exported to an .npz file holding
+Models are trained with pysioviz.gait_methods.train_cnn (PyTorch; the Auto Annotation pane's
+Train button or scripts/train_gait_cnn.py) and exported to an .npz file holding
 the layer weights, the input normalisation and metadata, so inference here needs only numpy.
 """
 
@@ -167,6 +168,15 @@ def fractional_toa(toa: np.ndarray, index: float) -> float:
     return float(toa[i] + frac * (toa[i + 1] - toa[i]))
 
 
+def model_summary(path: str) -> str:
+    """One line describing an exported model (training time, data, settings)."""
+    with np.load(path, allow_pickle=False) as f:
+        meta = json.loads(str(f['meta_json']))
+    return (f'{Path(path).name} · trained {meta.get("created", "?")} on {meta.get("n_train_events", "?")} events '
+            f'({len(meta.get("train_executions", []))} executions) · {meta.get("feature_set", "basic")} inputs · '
+            f'threshold {meta.get("threshold", 0.5)}')
+
+
 def find_models(session_dir: Optional[str]) -> List[str]:
     """Model files in <session>/gait_models, newest first."""
     if not session_dir:
@@ -181,7 +191,7 @@ class CnnEventsMethod(GaitMethod):
     key = 'gait_cnn'
     label = 'Gait CNN (trained model)'
     description = (
-        'Small 1D CNN trained on your manual annotations (scripts/train_gait_cnn.py). Inputs: foot IMU, lower '
+        'Small 1D CNN trained on your manual annotations (Train new model below). Inputs: foot IMU, lower '
         'leg gyroscope and hip flexion, or all Xsens IMUs (stored in the model); outputs IC / TC probabilities whose '
         'peaks become events. Leave the model '
         'empty to use the newest model in the session\'s gait_models folder.'
@@ -205,7 +215,7 @@ class CnnEventsMethod(GaitMethod):
             session = Path(data.path).parent
             raise FileNotFoundError(
                 f'no trained model in {session / MODELS_DIR}. Select a .npz model file, or train one on this '
-                f'session\'s annotations: uv run python scripts/train_gait_cnn.py --session "{session}" --leave-out none'
+                f'session\'s annotations with "Train new model"'
             )
         model = GaitCnnModel(path)
         threshold = float(p['threshold']) or model.threshold
