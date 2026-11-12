@@ -1,10 +1,15 @@
 """
 Tiny 1D CNN for gait event detection (numpy inference).
 
-Per foot, the network sees 10 channels at the Xsens rate (60 Hz):
-  foot IMU in the gaitmap foot body frame (acc_pa, acc_ml, acc_si, gyr_pa, gyr_ml, gyr_si),
-  lower leg gyroscope in its segment frame with the same left/right sign convention, and hip flexion.
-Because the foot body frame mirrors left and right, one model serves both feet.
+Per foot, the network sees one of two feature sets at the Xsens rate (60 Hz):
+  'basic' (10 channels): foot IMU in the gaitmap foot body frame (acc_pa, acc_ml, acc_si, gyr_pa,
+      gyr_ml, gyr_si), lower leg gyroscope in its segment frame, and hip flexion.
+  'all_imus' (44 channels): accelerometer + gyroscope of all seven Xsens trackers, each in its
+      segment frame - the analysed leg (foot, shank, thigh), the other leg (foot, shank, thigh) and
+      the pelvis - plus hip flexion of both legs.
+Every leg uses its own left/right sign convention (lateral, dorsiflexion, ... positive on both legs)
+and the pelvis is mirrored to the analysed side, so the left-foot input is the mirror image of the
+right-foot input and one model serves both feet.
 
 The network outputs per-sample IC and TC probabilities; events are the peaks of these curves.
 Models are trained with scripts/train_gait_cnn.py (PyTorch) and exported to an .npz file holding
@@ -29,24 +34,61 @@ from pysioviz.gait_methods.base import (
     in_ranges,
     merge_ranges,
 )
-from pysioviz.gait_methods.xsens_data import LOWER_LEG_SEGMENT, XsensGaitData, fsf_to_fbf, valid_runs
+from pysioviz.gait_methods.xsens_data import (
+    FOOT_SEGMENT,
+    LOWER_LEG_SEGMENT,
+    PELVIS_SEGMENT,
+    UPPER_LEG_SEGMENT,
+    XsensGaitData,
+    fsf_to_fbf,
+    valid_runs,
+)
 
-FEATURE_CHANNELS = ('acc_pa', 'acc_ml', 'acc_si', 'gyr_pa', 'gyr_ml', 'gyr_si',
-                    'shank_gyr_pa', 'shank_gyr_ml', 'shank_gyr_si', 'hip_flexion')
+_AXES = ('acc_pa', 'acc_ml', 'acc_si', 'gyr_pa', 'gyr_ml', 'gyr_si')
+FEATURE_CHANNELS = _AXES + ('shank_gyr_pa', 'shank_gyr_ml', 'shank_gyr_si', 'hip_flexion')  # 'basic'
+# (prefix, segment table or None for the pelvis, which leg: 'ipsi' = analysed foot, 'contra' = other)
+_ALL_IMU_SEGMENTS = (
+    ('foot', FOOT_SEGMENT, 'ipsi'), ('shank', LOWER_LEG_SEGMENT, 'ipsi'), ('thigh', UPPER_LEG_SEGMENT, 'ipsi'),
+    ('contra_foot', FOOT_SEGMENT, 'contra'), ('contra_shank', LOWER_LEG_SEGMENT, 'contra'),
+    ('contra_thigh', UPPER_LEG_SEGMENT, 'contra'), ('pelvis', None, 'ipsi'),
+)
+FEATURE_SETS = {
+    'basic': FEATURE_CHANNELS,
+    'all_imus': tuple(f'{prefix}_{axis}' for prefix, _, _ in _ALL_IMU_SEGMENTS for axis in _AXES)
+    + ('hip_flexion', 'contra_hip_flexion'),
+}
+OTHER_SIDE = {'left': 'right', 'right': 'left'}
 OUTPUT_EVENTS = (INITIAL_CONTACT, TERMINAL_CONTACT)  # output channel order
 MODELS_DIR = 'gait_models'  # default model folder inside a session folder
 CONTEXT_S = 2.0  # extra data run through the network around each analysed range
 
 
-def cnn_features(data: XsensGaitData, side: str) -> Tuple[np.ndarray, np.ndarray]:
-    """(N, 10) features on the motion tracker time base (data.toa_s) and the valid mask."""
-    foot, valid_foot = data.foot_imu_fbf(side)
-    shank_fsf, valid_shank = data.segment_imu(LOWER_LEG_SEGMENT[side])
-    shank = fsf_to_fbf(shank_fsf, side)[:, 3:6]
-    hip, valid_hip = data.hip_flexion_on_trackers(side)
-    x = np.column_stack([foot, shank, hip]).astype(np.float32)
-    valid = valid_foot & valid_shank & valid_hip & np.all(np.isfinite(x), axis=1)
-    return x, valid
+def cnn_features(data: XsensGaitData, side: str, feature_set: str = 'basic') -> Tuple[np.ndarray, np.ndarray]:
+    """(N, C) features of one foot on the motion tracker time base (data.toa_s) and the valid mask."""
+    if feature_set == 'basic':
+        foot, valid_foot = data.foot_imu_fbf(side)
+        shank_fsf, valid_shank = data.segment_imu(LOWER_LEG_SEGMENT[side])
+        shank = fsf_to_fbf(shank_fsf, side)[:, 3:6]
+        hip, valid_hip = data.hip_flexion_on_trackers(side)
+        x = np.column_stack([foot, shank, hip]).astype(np.float32)
+        valid = valid_foot & valid_shank & valid_hip & np.all(np.isfinite(x), axis=1)
+        return x, valid
+    if feature_set == 'all_imus':
+        columns, valid = [], None
+        for _, table, leg in _ALL_IMU_SEGMENTS:
+            limb = side if leg == 'ipsi' else OTHER_SIDE[side]
+            segment = PELVIS_SEGMENT if table is None else table[limb]
+            fsf, ok = data.segment_imu(segment)
+            # Legs in their own convention; the pelvis mirrored to the analysed side
+            columns.append(fsf_to_fbf(fsf, limb))
+            valid = ok if valid is None else valid & ok
+        for limb in (side, OTHER_SIDE[side]):
+            hip, ok = data.hip_flexion_on_trackers(limb)
+            columns.append(hip[:, None])
+            valid &= ok
+        x = np.column_stack(columns).astype(np.float32)
+        return x, valid & np.all(np.isfinite(x), axis=1)
+    raise ValueError(f'Unknown feature set {feature_set!r}')
 
 
 class GaitCnnModel:
@@ -64,8 +106,9 @@ class GaitCnnModel:
                 for i, dilation in enumerate(self.meta['dilations']):
                     layers.append((f[f'm{m}_w{i}'].astype(np.float32), f[f'm{m}_b{i}'].astype(np.float32), int(dilation)))
                 self.members.append(layers)
-        if tuple(self.meta['channels']) != FEATURE_CHANNELS:
-            raise ValueError(f'{path}: model expects channels {self.meta["channels"]}')
+        self.feature_set = str(self.meta.get('feature_set', 'basic'))
+        if tuple(self.meta['channels']) != FEATURE_SETS.get(self.feature_set):
+            raise ValueError(f'{path}: unknown input channels {self.meta["channels"]}')
 
     @property
     def threshold(self) -> float:
@@ -139,7 +182,8 @@ class CnnEventsMethod(GaitMethod):
     label = 'Gait CNN (trained model)'
     description = (
         'Small 1D CNN trained on your manual annotations (scripts/train_gait_cnn.py). Inputs: foot IMU, lower '
-        'leg gyroscope and hip flexion; outputs IC / TC probabilities whose peaks become events. Leave the model '
+        'leg gyroscope and hip flexion, or all Xsens IMUs (stored in the model); outputs IC / TC probabilities whose '
+        'peaks become events. Leave the model '
         'empty to use the newest model in the session\'s gait_models folder.'
     )
     requires = ('scipy',)
@@ -167,7 +211,7 @@ class CnnEventsMethod(GaitMethod):
         result = MethodResult(notes=[f'model {Path(path).name}, threshold {threshold:.2f}'])
 
         for side in sides:
-            x, valid = cnn_features(data, side)
+            x, valid = cnn_features(data, side, model.feature_set)
             mask = valid
             if ranges:
                 window = np.zeros(len(toa), dtype=bool)

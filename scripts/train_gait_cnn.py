@@ -31,7 +31,7 @@ from torch import nn
 
 from pysioviz.gait_methods.base import SIDES, merge_ranges
 from pysioviz.gait_methods.cnn import (
-    FEATURE_CHANNELS,
+    FEATURE_SETS,
     MODELS_DIR,
     OUTPUT_EVENTS,
     GaitCnnModel,
@@ -184,14 +184,15 @@ def train_member(seed: int, feats: Dict[str, np.ndarray], targets: Dict[str, np.
                  masks: Dict[str, np.ndarray], blocks: List[Tuple[str, int, int]], args) -> TinyGaitCNN:
     rng = np.random.default_rng(seed)
     torch.manual_seed(seed)
-    model = TinyGaitCNN(len(FEATURE_CHANNELS), args.width, args.kernel, args.dilations)
+    n_channels = len(FEATURE_SETS[args.features])
+    model = TinyGaitCNN(n_channels, args.width, args.kernel, args.dilations)
     opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=1e-4)
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, args.steps)
     lengths = np.array([e - s for _, s, e in blocks], dtype=float)
     probs = lengths / lengths.sum()
     w = args.window
     for step in range(args.steps):
-        xb = np.zeros((args.batch, len(FEATURE_CHANNELS), w), dtype=np.float32)
+        xb = np.zeros((args.batch, n_channels, w), dtype=np.float32)
         yb = np.zeros((args.batch, 2, w), dtype=np.float32)
         mb = np.zeros((args.batch, 1, w), dtype=np.float32)
         for k in range(args.batch):
@@ -272,6 +273,9 @@ def main():
     ap.add_argument('--report', help='CSV with the test comparison (default: next to the model)')
     ap.add_argument('--leave-out', choices=('second', 'first', 'none'), default='second',
                     help='Held-out executions of tasks annotated more than once')
+    ap.add_argument('--features', choices=tuple(FEATURE_SETS), default='all_imus',
+                    help="Input channels: 'basic' (foot IMU, shank gyroscope, hip flexion) or 'all_imus' "
+                         '(all seven Xsens trackers + both hip angles)')
     ap.add_argument('--gap-s', type=float, default=20.0, help='Gap that separates task executions')
     ap.add_argument('--margin-s', type=float, default=1.0, help='Margin around executions for events and loss')
     ap.add_argument('--members', type=int, default=5, help='Ensemble size (models with different seeds)')
@@ -320,7 +324,7 @@ def main():
     feats_raw, valid, targets = {}, {}, {}
     train_events = [ev for e in train for ev in e.events]
     for side in SIDES:
-        feats_raw[side], valid[side] = cnn_features(data, side)
+        feats_raw[side], valid[side] = cnn_features(data, side, args.features)
         targets[side] = event_targets(toa, train_events, side, args.sigma)
 
     blocks = []
@@ -335,8 +339,8 @@ def main():
     feats = {s: ((feats_raw[s] - mean) / std).astype(np.float32) for s in SIDES}
 
     print(f'\nTraining {args.members} members, {args.steps} steps each, '
-          f'{sum(p.numel() for p in TinyGaitCNN(len(FEATURE_CHANNELS), args.width, args.kernel, args.dilations).parameters())} '
-          f'parameters per member, {fs:.1f} Hz')
+          f'{sum(p.numel() for p in TinyGaitCNN(len(FEATURE_SETS[args.features]), args.width, args.kernel, args.dilations).parameters())} '
+          f'parameters per member, {len(FEATURE_SETS[args.features])} input channels ({args.features}), {fs:.1f} Hz')
     t0 = time.perf_counter()
     members = [train_member(seed, feats, targets, valid, blocks, args) for seed in range(args.members)]
     print(f'  trained in {time.perf_counter() - t0:.0f} s')
@@ -348,7 +352,8 @@ def main():
     for m, model in enumerate(members):
         arrays.update(model.export(f'm{m}'))
     meta = {
-        'format': 'pysioviz-gait-cnn-1', 'channels': list(FEATURE_CHANNELS), 'outputs': list(OUTPUT_EVENTS),
+        'format': 'pysioviz-gait-cnn-1', 'feature_set': args.features, 'channels': list(FEATURE_SETS[args.features]),
+        'outputs': list(OUTPUT_EVENTS),
         'sampling_rate_hz': fs, 'dilations': members[0].dilations, 'kernel': args.kernel, 'width': args.width,
         'n_members': len(members), 'sigma_samples': args.sigma, 'min_distance_s': args.min_distance_s,
         'threshold': 0.5, 'created': time.strftime('%Y-%m-%d %H:%M:%S'), 'session': str(session),
