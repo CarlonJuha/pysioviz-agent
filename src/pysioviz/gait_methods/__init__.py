@@ -18,12 +18,12 @@ from pysioviz.gait_methods.base import (
 )
 from pysioviz.gait_methods.cnn import CnnEventsMethod
 from pysioviz.gait_methods.gaitmap_methods import HerzerEventsMethod, RamppEventsMethod, ZuptStanceMethod
-from pysioviz.gait_methods.hip_angle import HipAngleExtremaMethod
+from pysioviz.gait_methods.foot_pelvis import FootPelvisDistanceMethod
 from pysioviz.gait_methods.leg_separation import LegSeparationMethod
 from pysioviz.gait_methods.xsens_data import XsensGaitData, find_mvn_file
 
 METHODS: List[GaitMethod] = [
-    HipAngleExtremaMethod(),
+    FootPelvisDistanceMethod(),
     LegSeparationMethod(),
     ZuptStanceMethod(),
     HerzerEventsMethod(),

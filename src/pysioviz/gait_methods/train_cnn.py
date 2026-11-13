@@ -419,7 +419,7 @@ def main():
                                            np_model.threshold, min_dist))]
     from pysioviz.gait_methods import METHODS_BY_KEY
 
-    baselines = [('Hip angle +0.15 s', 'xsens_hip_angle', {'ic_offset_s': 0.15, 'tc_offset_s': 0.15}),
+    baselines = [('Foot-pelvis distance', 'xsens_foot_pelvis', {}),
                  ('Herzer (gaitmap)', 'gaitmap_herzer', {})]
     for name, key, params in baselines:
         method = METHODS_BY_KEY[key]
