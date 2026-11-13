@@ -62,11 +62,11 @@ class FootPelvisDistanceMethod(GaitMethod):
                   decimals=2, unit='m', help='How far the foot must swing past the pelvis to count as a step.'),
         ParamSpec('min_stride_s', 'Min. stride time', 0.6, minimum=0.1, maximum=3.0, step=0.05, unit='s',
                   help='Minimum time between two extrema of the same kind on one leg.'),
-        # Defaults calibrated on P20 (424 manual events): the ankle is furthest ahead ~45 ms before IC,
-        # the toe furthest behind ~10 ms before TC
-        ParamSpec('ic_offset_s', 'IC offset', 0.045, minimum=-0.5, maximum=0.5, step=0.005, decimals=3, unit='s',
+        # Raw extrema by default. On P20 the ankle is furthest ahead ~45 ms before IC and the toe
+        # furthest behind ~10 ms before TC; set offsets only to correct such a known bias.
+        ParamSpec('ic_offset_s', 'IC offset', 0.0, minimum=-0.5, maximum=0.5, step=0.005, decimals=3, unit='s',
                   help='IC = time the foot is furthest ahead + offset.'),
-        ParamSpec('tc_offset_s', 'TC offset', 0.01, minimum=-0.5, maximum=0.5, step=0.005, decimals=3, unit='s',
+        ParamSpec('tc_offset_s', 'TC offset', 0.0, minimum=-0.5, maximum=0.5, step=0.005, decimals=3, unit='s',
                   help='TC = time the foot is furthest behind + offset.'),
     ]
 
