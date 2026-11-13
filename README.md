@@ -73,6 +73,7 @@ The **Auto Annotation** pane (tabbed with Notes; **Gait → Auto Annotation Pane
 | Method | Input | Events | Needs |
 | --- | --- | --- | --- |
 | Xsens foot-pelvis distance | Per leg, fore-aft distance of the foot from the pelvis along the pelvis heading (Zeni et al. 2008; ankle for IC, toe for TC) | IC when the foot is furthest ahead, TC when furthest behind (+ offsets) | — |
+| Xsens Desailly high-pass (HPA) | Forward coordinate of the ankle (heel) and toe, high-pass filtered at 0.5× / 1.1× the estimated gait frequency (Desailly et al. 2009) | IC at maxima of the heel signal, TC at minima of the toe signal | — |
 | Xsens leg separation | Fore-aft distance between the legs along the pelvis heading (ankles for IC, toes for TC) | At its extrema: IC of the leading leg, TC of the trailing leg (+ offsets) | — |
 | gaitmap ZUPT stance | Foot IMU, gaitmap Norm / ARED / SHOE ZUPT detector | IC / TC at stance start / end, stance bars | `gaitmap` |
 | gaitmap Herzer events | Foot IMU, strides from ZUPT stance ends (or Barth DTW) | IC, TC | `gaitmap` |
