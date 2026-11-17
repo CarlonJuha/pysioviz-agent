@@ -79,8 +79,11 @@ The **Auto Annotation** pane (tabbed with Notes; **Gait → Auto Annotation Pane
 | gaitmap ZUPT stance | Foot IMU, gaitmap Norm / ARED / SHOE ZUPT detector | IC / TC at stance start / end, stance bars | `gaitmap` |
 | gaitmap Herzer events | Foot IMU, strides from ZUPT stance ends (or Barth DTW) | IC, TC | `gaitmap` |
 | gaitmap Rampp events | Foot IMU, Barth DTW strides | IC, TC | `gaitmap_mad` |
+| MP-DTW (Voisard) | Foot tracker sagittal gyration + jerk of the gravity-free acceleration; per trial (activity, or 40 s chunks) the most repeated stride is found with a matrix profile, annotated by DTW against a model stride and used as the template for all strides (own implementation of Voisard et al. 2024) | IC, TC | — |
 
 The foot IMU is the raw Xsens foot tracker signal rotated into the anatomical foot frame using Xsens' own sensor and segment orientations, then converted to gaitmap's foot body frame. Choose the feet and what to analyse (whole recording, timeline range, all or filtered activities, current activity, visible range), set the parameters and run; the run's method, parameters, scope and library versions are stored with the layer.
+
+MP-DTW's built-in model stride is the average of manually annotated level-walking strides of one participant (P20), so its events follow manual IC / TC definitions rather than the authors' walkway-based model. A model stride from other annotations can be built with `pysioviz.gait_methods.mpdtw.build_template(data, events)` and its `.save(path)`, then selected as the method's model stride file.
 
 Each visible layer is drawn as a coloured lane at the bottom of both foot tracks. Right-click a lane (or use **Accept into manual**) to copy detections into the manual annotations: one event, the current activity, the visible range or the whole layer; events already annotated within 30 ms are skipped. Copied events keep their origin in `source` and are labelled `·A` (`accepted:<layer id>:<name>`), or `·C` once moved or changed by hand (`corrected:...`); events you add yourself are `manual`. Layers are saved in the same `gait_events.hdf5` under `method_layers/`.
 

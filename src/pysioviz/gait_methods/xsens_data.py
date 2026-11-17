@@ -294,6 +294,19 @@ class XsensGaitData:
             self._cache[key] = (np.column_stack([acc_seg, gyr_seg]), valid)
         return self._cache[key]  # type: ignore[return-value]
 
+    def segment_free_acc(self, seg: str) -> np.ndarray:
+        """Gravity-free acceleration (N, 3) in m/s^2 of the tracker on segment `seg`, in the global frame,
+        on the motion tracker time base (Xsens' own orientation-based gravity removal)."""
+        key = f'free_acc:{seg}'
+        if key not in self._cache:
+            mt = self._root['xsens-motion-trackers']
+            try:
+                i = self._segment_index('xsens-motion-trackers', 'free_acceleration', seg)
+            except KeyError:
+                i = self._segment_index('xsens-motion-trackers', 'acceleration', seg)
+            self._cache[key] = mt['free_acceleration'][:, i, :].astype(np.float64)
+        return self._cache[key]  # type: ignore[return-value]
+
     def foot_imu_fbf(self, side: str) -> Tuple[np.ndarray, np.ndarray]:
         """Foot IMU in the gaitmap foot body frame (columns FBF_COLUMNS) and the valid mask."""
         fsf, valid = self.foot_imu_fsf(side)
