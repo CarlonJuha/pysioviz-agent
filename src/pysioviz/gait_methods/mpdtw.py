@@ -43,12 +43,16 @@ W_GYR = 0.5  # weight of the angular velocity in the combined autocorrelation
 ALPHA_ACF = 0.7  # relative height of the first autocorrelation peak
 MIN_LAG_S = 0.8  # minimum stride duration
 ACF_SEARCH_FRAC = 0.25
+ACF_MIN_SEARCH_S = 2.0
 TWO_FOOT_RATIO = 1.5
 AV_START_FRAC, AV_END_FRAC = 1.0 / 3.0, 2.0 / 3.0  # annotation vector: centre third of the window
 ITAKURA_MAX_SLOPE = 2.0
 MU_MIN = 0.1  # minimum amplitude ratio of a candidate to the reference
 FILTER_ORDER, FILTER_FC_HZ = 8, 14.0
 JERK_WIN_S = 0.09
+
+TIER_MIN_STRIDES = 3  # annotated strides needed to build a model stride for an activity tier
+TIER_STRIDE_RANGE_S = (0.7, 2.2)  # stride durations accepted for tier model strides (stairs are slow)
 
 CHUNK_S = 40.0  # longer ranges are processed in chunks of this length...
 CHUNK_OVERLAP_S = 6.0  # ...overlapping by this much
@@ -67,6 +71,7 @@ class StrideTemplate:
     tc: float
     ic: float
     info: str = ''
+    n_strides: int = 0
 
     def resampled(self, n: int) -> Tuple[np.ndarray, np.ndarray, int, int]:
         """Template stretched to n samples, event indices scaled accordingly."""
@@ -137,7 +142,10 @@ def _stride_one_side(gyr: np.ndarray, free: np.ndarray, fs: float) -> int:
     from scipy.signal import find_peaks
 
     acf = W_GYR * _autocorr(gyr) + (1 - W_GYR) * sum(_autocorr(free[:, k]) for k in range(3)) / 3
-    y = acf[:int(len(acf) * ACF_SEARCH_FRAC)]
+    # A quarter of the trial in the published method; short trials (single activity bouts) search up
+    # to half of the trial so that a stride of up to ACF_MIN_SEARCH_S still fits
+    n_search = max(int(len(acf) * ACF_SEARCH_FRAC), min(len(acf) // 2, int(ACF_MIN_SEARCH_S * fs)))
+    y = acf[:n_search]
     i0 = int(round(MIN_LAG_S * fs))
     if len(y) <= i0 + 1:
         return 0
@@ -332,47 +340,85 @@ class MpDtwMethod(GaitMethod):
                   help='Minimum correlation with the reference stride for a stride candidate.'),
         ParamSpec('nms_frac', 'Min. candidate spacing', 0.5, minimum=0.1, maximum=1.0, step=0.05, decimals=2,
                   help='Minimum distance between stride candidates, as a fraction of the stride duration.'),
+        ParamSpec('tier_templates', 'Model stride per activity tier', False, kind='bool',
+                  help='With the "Activity bouts" scope: build a model stride for each activity label from the '
+                       f'manual events on its bouts (at least {TIER_MIN_STRIDES} strides), else use the model above.'),
     ]
 
     def run(self, data: XsensGaitData, params: Dict[str, Any], sides: Sequence[str] = SIDES,
             ranges: Optional[Sequence[TimeRange]] = None) -> MethodResult:
+        """Each range is one trial with its own reference stride (e.g. one activity bout). A range too
+        short for a trial falls back to the merged neighbouring ranges. Without ranges the recording is
+        processed in overlapping chunks."""
         p = self.resolve_params(params)
-        result = MethodResult()
         template = StrideTemplate.load(p['template_path']) if p['template_path'] else default_template()
+        return self._detect(data, p, sides, ranges, template)
+
+    def run_tiers(self, data: XsensGaitData, params: Dict[str, Any], sides: Sequence[str],
+                  bouts: Sequence[Tuple[float, float, str]], events: Sequence[Tuple[str, str, float]]) -> MethodResult:
+        """Run per activity label: bouts of a label whose manual events give at least TIER_MIN_STRIDES
+        strides get a model stride built from them, the others the configured model stride."""
+        p = self.resolve_params(params)
+        fallback = StrideTemplate.load(p['template_path']) if p['template_path'] else default_template()
+        result = MethodResult()
+        used: List[str] = []
+        skipped: List[str] = []
+        for label in dict.fromkeys(lab for _, _, lab in bouts):
+            ranges = [(s, e) for s, e, lab in bouts if lab == label]
+            try:
+                template = build_template(data, events, ranges=ranges, info=f'{label} (session annotations)',
+                                          stride_range_s=TIER_STRIDE_RANGE_S, min_strides=TIER_MIN_STRIDES)
+                used.append(f'{label} ({template.n_strides} strides)')
+            except ValueError:
+                template = fallback
+                skipped.append(label)
+            result.events += self._detect(data, p, sides, ranges, template).events
+        result.events.sort(key=lambda e: e.toa_s)
+        result.notes.append(f'{len(bouts)} activity bouts, each a trial')
+        if used:
+            result.notes.append("model stride from this session's annotations for: " + ', '.join(used)
+                                + ' (annotated bouts of these labels are partly scored on their own model strides)')
+        if skipped:
+            result.notes.append(f'model stride "{fallback.info or "custom"}" for: {", ".join(skipped)}')
+        return result
+
+    def _detect(self, data: XsensGaitData, p: Dict[str, Any], sides: Sequence[str],
+                ranges: Optional[Sequence[TimeRange]], template: StrideTemplate) -> MethodResult:
+        result = MethodResult()
         sig = {s: foot_signals(data, s) for s in SIDES}
         toa = data.toa_s
         fs = data.sampling_rate_hz
         valid = sig['left'][2] & sig['right'][2]
-        if ranges:
-            windows = merge_ranges([(s - RANGE_MARGIN_S, e + RANGE_MARGIN_S) for s, e in ranges])
-        else:
-            windows = [(toa[a], toa[b - 1]) for a, b in valid_runs(valid, 1)]
-            result.notes.append(f'whole recording processed in {CHUNK_S:.0f} s chunks; '
-                                'strides are also found outside walking activities')
-        chunks = []
-        for s, e in windows:
-            t = s
-            while True:
-                chunks.append((t, min(t + CHUNK_S, e)))
-                if t + CHUNK_S >= e:
-                    break
-                t += CHUNK_S - CHUNK_OVERLAP_S
-        found: Dict[str, List[Tuple[float, float]]] = {s: [] for s in sides}
-        n_fail = 0
-        for c0, c1 in chunks:
+
+        def chunked(windows):
+            out = []
+            for s, e in windows:
+                t = s
+                while True:
+                    out.append((t, min(t + CHUNK_S, e)))
+                    if t + CHUNK_S >= e:
+                        break
+                    t += CHUNK_S - CHUNK_OVERLAP_S
+            return out
+
+        def process(c0: float, c1: float, trial_sides):
+            """Per side the (event type, toa) of one trial, or None where no trial could be formed."""
             i0, i1 = data.index_range(c0, c1)
-            if i1 - i0 < 4 * fs or not valid[i0:i1].all():
-                parts = valid_runs(valid[i0:i1], int(4 * fs))
+            out = {s: None for s in trial_sides}
+            if i1 - i0 < 4 or not valid[i0:i1].all():
+                parts = valid_runs(valid[i0:i1], 4)
                 if not parts:
-                    continue
+                    return out
                 a, b = max(parts, key=lambda r: r[1] - r[0])  # longest stretch without dropouts
                 i0, i1 = i0 + a, i0 + b
+            if i1 - i0 <= 3 * (FILTER_ORDER + 1):
+                return out
             prepared = {}
             for s in SIDES:
                 g, free, _, _ = sig[s]
                 gf, ff = _lowpass(g[i0:i1], fs), _lowpass(free[i0:i1], fs)
                 prepared[s] = (gf, ff, jerk_magnitude(ff, fs))
-            for side in sides:
+            for side in trial_sides:
                 other = 'left' if side == 'right' else 'right'
                 gf, ff, jk = prepared[side]
                 try:
@@ -380,23 +426,55 @@ class MpDtwMethod(GaitMethod):
                                        sig_self=(gf, ff))
                 except (ValueError, np.linalg.LinAlgError):
                     res = None
-                if res is None:
-                    n_fail += 1
+                if res is not None:
+                    out[side] = [(et, float(toa[i0 + k])) for tc, ic, _ in res.strides
+                                 for et, k in ((TERMINAL_CONTACT, tc), (INITIAL_CONTACT, ic))]
+            return out
+
+        found: Dict[str, List[Tuple[str, float]]] = {s: [] for s in sides}
+        failed: List[Tuple[str, float, float]] = []  # (side, start, end) of ranges without a trial
+        if ranges:
+            trials = [((s - RANGE_MARGIN_S, e + RANGE_MARGIN_S), (s, e)) for s, e in ranges if e > s]
+        else:
+            windows = [(toa[a], toa[b - 1]) for a, b in valid_runs(valid, 1)]
+            trials = [(c, c) for c in chunked(windows)]
+            result.notes.append(f'whole recording processed in {CHUNK_S:.0f} s chunks; '
+                                'strides are also found outside walking activities')
+        for (c0, c1), (k0, k1) in trials:
+            for side, evs in process(c0, c1, sides).items():
+                if evs is None:
+                    failed.append((side, k0, k1))
+                else:
+                    found[side] += [(et, t) for et, t in evs if k0 <= t <= k1]
+        n_fallback = 0
+        if ranges and failed:
+            # Short ranges: detect over the merged neighbouring ranges and keep what falls inside them
+            context = merge_ranges([(s - RANGE_MARGIN_S, e + RANGE_MARGIN_S) for s, e in ranges])
+            for c0, c1 in chunked(context):
+                todo = [(side, k0, k1) for side, k0, k1 in failed if k1 >= c0 and k0 <= c1]
+                if not todo:
                     continue
-                for tc, ic, _ in res.strides:
-                    if i0 + max(tc, ic) < i1:
-                        found[side].append((float(toa[i0 + tc]), float(toa[i0 + ic])))
+                res = process(c0, c1, sorted({side for side, _, _ in todo}))
+                for side, k0, k1 in todo:
+                    if res[side] is not None:
+                        found[side] += [(et, t) for et, t in res[side] if k0 <= t <= k1]
+            n_fallback = len(failed)
         min_gap = 0.25
         for side in sides:
-            for event_type, k in ((TERMINAL_CONTACT, 0), (INITIAL_CONTACT, 1)):
-                times = sorted(t[k] for t in found[side])
+            for event_type in (TERMINAL_CONTACT, INITIAL_CONTACT):
+                times = sorted(t for et, t in found[side] if et == event_type)
                 kept: List[float] = []
-                for t in times:  # overlapping chunks detect the same events twice
+                for t in times:  # overlapping trials detect the same events twice
                     if not kept or t - kept[-1] > min_gap:
                         kept.append(t)
                 result.events += [DetectedEvent(event_type, side, t) for t in kept if in_ranges(t, ranges)]
-        if n_fail:
-            result.notes.append(f'{n_fail} foot-trial(s) without a detectable stride duration or reference stride')
+        if ranges:
+            result.notes.append(f'{len(trials)} range(s), each a trial with its own reference stride')
+        if n_fallback:
+            result.notes.append(f'{n_fallback} foot-range(s) too short for a trial: detected over the merged '
+                                'neighbouring ranges instead')
+        elif failed:
+            result.notes.append(f'{len(failed)} foot-chunk(s) without a detectable stride duration or reference stride')
         result.notes.append(f'model stride: {template.info or "custom"}')
         result.events.sort(key=lambda e: e.toa_s)
         return result
@@ -406,7 +484,8 @@ class MpDtwMethod(GaitMethod):
 
 
 def build_template(data: XsensGaitData, events: Sequence[Tuple[str, str, float]], n: int = 100,
-                   ranges: Optional[Sequence[TimeRange]] = None, info: str = '') -> StrideTemplate:
+                   ranges: Optional[Sequence[TimeRange]] = None, info: str = '',
+                   stride_range_s: Tuple[float, float] = (0.7, 1.6), min_strides: int = 5) -> StrideTemplate:
     """Model stride from manually annotated strides: windows [TC - 0.3 T, TC + 0.7 T] (T = time to the
     next TC of the same foot, with one IC in between), resampled to n samples, each channel normalised
     by its maximum, averaged over strides and both feet."""
@@ -419,7 +498,7 @@ def build_template(data: XsensGaitData, events: Sequence[Tuple[str, str, float]]
         ics = sorted(t for e, s, t in events if s == side and e == INITIAL_CONTACT)
         for t0, t1 in zip(tcs[:-1], tcs[1:]):
             T = t1 - t0
-            if not 0.7 <= T <= 1.6 or (ranges and not in_ranges(t0, ranges)):
+            if not stride_range_s[0] <= T <= stride_range_s[1] or (ranges and not in_ranges(t0, ranges)):
                 continue
             mid = [t for t in ics if t0 < t < t1]
             if len(mid) != 1:
@@ -434,12 +513,12 @@ def build_template(data: XsensGaitData, events: Sequence[Tuple[str, str, float]]
             gyrs.append(gs / np.max(np.abs(gs)))
             jerks.append(js / np.max(js))
             ic_pos.append((mid[0] - t0) / T)
-    if len(gyrs) < 5:
-        raise ValueError(f'only {len(gyrs)} usable annotated strides (need at least 5)')
+    if len(gyrs) < min_strides:
+        raise ValueError(f'only {len(gyrs)} usable annotated strides (need at least {min_strides})')
     tc = 0.3 * (n - 1)
     ic = (0.3 + float(np.median(ic_pos))) * (n - 1)
     info = info or f'{len(gyrs)} annotated strides'
-    return StrideTemplate(np.mean(gyrs, axis=0), np.mean(jerks, axis=0), tc, ic, info)
+    return StrideTemplate(np.mean(gyrs, axis=0), np.mean(jerks, axis=0), tc, ic, info, len(gyrs))
 
 
 def write_template_module(template: StrideTemplate, path: str) -> None:

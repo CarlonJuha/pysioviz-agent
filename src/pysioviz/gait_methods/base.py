@@ -119,3 +119,19 @@ def merge_ranges(ranges: Sequence[TimeRange]) -> List[TimeRange]:
         else:
             merged.append([start, end])
     return [(s, e) for s, e in merged]
+
+
+def activity_bouts(segments: Sequence[Tuple[str, int, float, float]], max_gap_s: float = 0.2
+                   ) -> List[Tuple[float, float, str]]:
+    """Bouts of one activity tier: consecutive segments (label, track, start, end) with the same label on
+    the same track, at most max_gap_s apart, joined (e.g. the transition-in, steady and transition-out
+    parts of one stair passage). Returns (start, end, label), sorted by start."""
+    by_tier: Dict[Tuple[str, int], List[List[float]]] = {}
+    for label, track, start, end in sorted(segments, key=lambda s: s[2]):
+        runs = by_tier.setdefault((label, int(track)), [])
+        if runs and start - runs[-1][1] <= max_gap_s:
+            runs[-1][1] = max(runs[-1][1], end)
+        else:
+            runs.append([float(start), float(end)])
+    bouts = [(s, e, label) for (label, _), runs in by_tier.items() for s, e in runs if e > s]
+    return sorted(bouts)

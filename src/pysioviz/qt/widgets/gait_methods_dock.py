@@ -16,7 +16,8 @@ import numpy as np
 from PyQt6 import QtCore, QtGui, QtWidgets
 
 from pysioviz.gait_methods import METHODS, GaitMethod, MethodResult, ParamSpec, XsensGaitData
-from pysioviz.gait_methods.base import INITIAL_CONTACT, TERMINAL_CONTACT, TimeRange, merge_ranges, module_available
+from pysioviz.gait_methods.base import (INITIAL_CONTACT, TERMINAL_CONTACT, TimeRange, activity_bouts, merge_ranges,
+                                       module_available)
 from pysioviz.gait_methods.cnn import find_models, model_summary
 from pysioviz.gait_methods.compare import STATS_HEADER, compare_events, stats_row, write_stats_csv
 from pysioviz.gait_methods.gaitmap_methods import gaitmap_versions
@@ -53,6 +54,7 @@ SCOPES = (
     ('session', 'Whole recording'),
     ('timeline', 'Timeline range (cropped)'),
     ('activities', 'All activities'),
+    ('bouts', 'Activity bouts, each separately (per tier)'),
     ('filtered', 'Activities matching the timeline filter'),
     ('current', 'Current activity'),
     ('view', 'Visible timeline range'),
@@ -74,15 +76,20 @@ class MethodRunner(QtCore.QThread):
     failed = QtCore.pyqtSignal(str)
 
     def __init__(self, method: GaitMethod, mvn_path: str, params: Dict[str, Any], sides: Sequence[str],
-                 ranges: Optional[List[TimeRange]], parent: Optional[QtCore.QObject] = None):
+                 ranges: Optional[List[TimeRange]], parent: Optional[QtCore.QObject] = None,
+                 tiers: Optional[Tuple[list, list]] = None):
         super().__init__(parent)
         self.method, self.mvn_path, self.params, self.sides, self.ranges = method, mvn_path, params, sides, ranges
+        self.tiers = tiers  # (labelled bouts, manual events) for methods with run_tiers
 
     def run(self):
         t0 = time.perf_counter()
         try:
             with XsensGaitData(self.mvn_path) as data:
-                result = self.method.run(data, self.params, sides=self.sides, ranges=self.ranges)
+                if self.tiers is not None:
+                    result = self.method.run_tiers(data, self.params, self.sides, *self.tiers)
+                else:
+                    result = self.method.run(data, self.params, sides=self.sides, ranges=self.ranges)
             self.succeeded.emit(result, time.perf_counter() - t0)
         except Exception as e:
             print(traceback.format_exc(), flush=True)
@@ -523,7 +530,7 @@ class GaitMethodsDock(QtWidgets.QDockWidget):
         self.scope_combo.clear()
         has_activities = bool(self.timeline.activities)
         for key, label in SCOPES:
-            if key in ('activities', 'filtered', 'current') and not has_activities:
+            if key in ('activities', 'bouts', 'filtered', 'current') and not has_activities:
                 continue
             self.scope_combo.addItem(label, key)
         idx = self.scope_combo.findData(current)
@@ -541,6 +548,10 @@ class GaitMethodsDock(QtWidgets.QDockWidget):
             return [(engine.min_toa_s, engine.max_toa_s)], 'timeline range'
         if scope == 'activities':
             return merge_ranges([(a.start_toa_s, a.end_toa_s) for a in acts]), f'all activities ({len(acts)})'
+        if scope == 'bouts':
+            # Not merged: methods that analyse each range on its own (MP-DTW) treat every bout as a trial
+            bouts = activity_bouts([(a.label, a.track, a.start_toa_s, a.end_toa_s) for a in acts])
+            return [(s, e) for s, e, _ in bouts], f'activity bouts per tier ({len(bouts)})'
         if scope == 'filtered':
             label = self.timeline.activity_filter_label
             chosen = [a for a in acts if label is None or a.label == label]
@@ -576,10 +587,20 @@ class GaitMethodsDock(QtWidgets.QDockWidget):
                                       if scope == 'current' else 'Nothing to analyse in this scope.')
             return
 
+        tiers = None
+        if params.get('tier_templates') and hasattr(method, 'run_tiers'):
+            if scope == 'bouts':
+                acts = self.timeline.activities
+                bouts = activity_bouts([(a.label, a.track, a.start_toa_s, a.end_toa_s) for a in acts])
+                events = [(ev.event_type, ev.side, ev.toa_s) for ev in self.timeline.events]
+                tiers = (bouts, events)
+            else:
+                scope_text += ' (model stride per tier needs the "Activity bouts" scope: not used)'
+
         n_same = sum(1 for lay in self.timeline.layers if lay.method_key == method.key)
         name = self.name_edit.text().strip() or f'{method.label} #{n_same + 1}'
         self._run_context = dict(method=method, params=params, sides=sides, scope=scope_text, name=name)
-        self._runner = MethodRunner(method, self.mvn_path, params, sides, ranges, self)
+        self._runner = MethodRunner(method, self.mvn_path, params, sides, ranges, self, tiers=tiers)
         self._runner.succeeded.connect(self._on_run_succeeded)
         self._runner.failed.connect(self._on_run_failed)
         self._runner.finished.connect(self._on_runner_finished)
