@@ -61,11 +61,33 @@ class GaitMainWindow(PysiovizMainWindow):
 
     def _create_docks(self):
         super()._create_docks()
+        area, orient = QtCore.Qt.DockWidgetArea, QtCore.Qt.Orientation
+        # Gait layout: top row Notes | video grid | 3D pose side by side; the IMU traces span the
+        # full width directly above the gait event timeline, so traces and events line up in time
+        self.addDockWidget(area.BottomDockWidgetArea, self.imu_dock)
+        self.splitDockWidget(self.imu_dock, self.timeline_dock, orient.Vertical)
+        self.splitDockWidget(self.video_grid_dock, self.pose_3d_dock, orient.Horizontal)
         # Automatic detection pane, tabbed with the notes in the left column
         self.methods_dock = GaitMethodsDock(self.playback_engine, self.timeline_dock, self)
-        self.addDockWidget(QtCore.Qt.DockWidgetArea.TopDockWidgetArea, self.methods_dock)
+        self.addDockWidget(area.TopDockWidgetArea, self.methods_dock)
         self.tabifyDockWidget(self.notes_dock, self.methods_dock)
         self.methods_dock.raise_()
+
+    def apply_proportional_layout(self):
+        """Top row (Notes 19% | video grid 51% | 3D pose 30%) over the full-width IMU traces and the
+        gait event timeline."""
+        total_w, total_h = self.width(), self.height()
+        if total_w <= 100 or total_h <= 100:
+            return
+        h_timeline = max(180, int(total_h * 0.22))
+        h_imu = max(160, int(total_h * 0.24))
+        h_top = max(200, total_h - h_timeline - h_imu)
+        self.resizeDocks([self.video_grid_dock, self.imu_dock, self.timeline_dock],
+                         [h_top, h_imu, h_timeline], QtCore.Qt.Orientation.Vertical)
+        w_notes = int(total_w * 0.19)
+        w_grid = int(total_w * 0.51)
+        self.resizeDocks([self.notes_dock, self.video_grid_dock, self.pose_3d_dock],
+                         [w_notes, w_grid, total_w - w_notes - w_grid], QtCore.Qt.Orientation.Horizontal)
 
     def load_session(self, session_path: str):
         super().load_session(session_path)
