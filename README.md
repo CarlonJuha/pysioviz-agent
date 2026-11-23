@@ -44,7 +44,7 @@ uv run -m pysioviz --base-path <session dir> --video-height 1080 --hwaccel d3d11
 ```
 
 ### PysioViz-Gait
-A second tool dedicated to gait event annotation. It reuses the PysioViz viewers, but replaces activity segmentation masks with point events: terminal contact (TC, toe off) and initial contact (IC, heel strike), on separate Left and Right foot tracks. The first-person feed is replaced by Left / Right IMU traces (Xsens motion trackers from `mvn-analyze.hdf5`) showing 5 s before and after the current time, with a selectable segment (foot, lower leg, upper leg) and signal (gyroscope, acceleration, free acceleration). Annotated TC / IC events are overlaid on the IMU plot of the matching side, so they can be aligned with signal features.
+A second tool dedicated to gait event annotation. It reuses the PysioViz viewers, but replaces activity segmentation masks with point events: terminal contact (TC, toe off) and initial contact (IC, heel strike), on separate Left and Right foot tracks. The first-person feed is replaced by Left / Right IMU traces (Xsens motion trackers from `mvn-analyze.hdf5`) showing a selectable window before and after the current time (±1 to ±5 s, default ±2 s, remembered between runs), with a selectable segment (foot, lower leg, upper leg) and signal (gyroscope, acceleration, free acceleration). Annotated TC / IC events are overlaid on the IMU plot of the matching side, so they can be aligned with signal features.
 
 ```bash
 uv run pysioviz-gait --base-path <session dir>

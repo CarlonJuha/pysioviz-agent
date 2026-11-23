@@ -1,7 +1,7 @@
 """
 Gait IMU Dock Widget.
-Left / Right IMU traces (Xsens motion trackers) in a fixed window of
-IMU_HALF_WINDOW_S seconds before and after the current playback time.
+Left / Right IMU traces (Xsens motion trackers) in a window of a selectable number of
+seconds before and after the current playback time (default IMU_HALF_WINDOW_S, remembered between runs).
 """
 
 import ast
@@ -17,8 +17,11 @@ from pysioviz.qt.time_axis_item import RelativeTimeAxisItem
 from pysioviz.qt.widgets.gait_event_timeline_dock import EVENT_TYPES, GaitEventTimelineDock
 
 
-# Seconds of IMU samples shown before and after the current time.
-IMU_HALF_WINDOW_S: float = 5.0
+# Seconds of IMU samples shown before and after the current time: default and selectable values.
+IMU_HALF_WINDOW_S: float = 2.0
+IMU_HALF_WINDOW_CHOICES_S = (1.0, 1.5, 2.0, 3.0, 5.0)
+_SETTINGS = ('KU Leuven eMedia Lab', 'PysioViz-Gait')
+_SETTINGS_KEY = 'imu/half_window_s'
 
 TRACKERS_GROUP = 'mvn-analyze/xsens-motion-trackers'
 TIME_DATASET_CANDIDATES = ('toa_s', 'process_time_s')
@@ -103,18 +106,18 @@ class _SidePlot:
             else:
                 line.hide()
 
-    def update(self, current_toa_s: float, t0: float):
+    def update(self, current_toa_s: float, t0: float, half_window_s: float = IMU_HALF_WINDOW_S):
         center_rel = current_toa_s - t0
-        self.widget.setXRange(center_rel - IMU_HALF_WINDOW_S, center_rel + IMU_HALF_WINDOW_S, padding=0.0)
+        self.widget.setXRange(center_rel - half_window_s, center_rel + half_window_s, padding=0.0)
         self.cursor.setValue(center_rel)
 
         toas, vals = (None, None)
         # Skip the read entirely outside the recording: the paged reader would otherwise reload a page each frame
         if (
             self.reader is not None
-            and self.reader.min_toa_s - IMU_HALF_WINDOW_S <= current_toa_s <= self.reader.max_toa_s + IMU_HALF_WINDOW_S
+            and self.reader.min_toa_s - half_window_s <= current_toa_s <= self.reader.max_toa_s + half_window_s
         ):
-            toas, vals = self.reader.get_data_window(current_toa_s, 2.0 * IMU_HALF_WINDOW_S)
+            toas, vals = self.reader.get_data_window(current_toa_s, 2.0 * half_window_s)
 
         if toas is None or toas.size == 0:
             for c in self.curves:
@@ -133,10 +136,10 @@ class _SidePlot:
 
 
 class GaitImuDock(QtWidgets.QDockWidget):
-    """Dock with Left / Right IMU plots following the playhead (±IMU_HALF_WINDOW_S)."""
+    """Dock with Left / Right IMU plots following the playhead (± a selectable window)."""
 
     def __init__(self, playback_engine: PlaybackEngine, parent: Optional[QtWidgets.QWidget] = None):
-        super().__init__('IMU (±5 s)', parent)
+        super().__init__('IMU', parent)
         self.setObjectName('GaitImuDock')
         self.playback_engine = playback_engine
         self.setAllowedAreas(QtCore.Qt.DockWidgetArea.AllDockWidgetAreas)
@@ -145,6 +148,13 @@ class GaitImuDock(QtWidgets.QDockWidget):
         self._time_ds: Optional[str] = None
         self._tracker_names: List[str] = []
         self._event_source: Optional[GaitEventTimelineDock] = None
+        self.half_window_s = IMU_HALF_WINDOW_S
+        try:
+            saved = float(QtCore.QSettings(*_SETTINGS).value(_SETTINGS_KEY, IMU_HALF_WINDOW_S))
+            if saved in IMU_HALF_WINDOW_CHOICES_S:
+                self.half_window_s = saved
+        except (TypeError, ValueError):
+            pass
 
         self._build_ui()
         self.playback_engine.time_changed.connect(self._on_time_changed)
@@ -183,6 +193,13 @@ class GaitImuDock(QtWidgets.QDockWidget):
         self.signal_combo = QtWidgets.QComboBox()
         self.signal_combo.addItems(list(SIGNALS))
         controls.addWidget(self.signal_combo)
+        controls.addWidget(QtWidgets.QLabel('Window:'))
+        self.window_combo = QtWidgets.QComboBox()
+        self.window_combo.setToolTip('Seconds shown before and after the current time')
+        for w in IMU_HALF_WINDOW_CHOICES_S:
+            self.window_combo.addItem(f'±{w:g} s', w)
+        self.window_combo.setCurrentIndex(IMU_HALF_WINDOW_CHOICES_S.index(self.half_window_s))
+        controls.addWidget(self.window_combo)
         controls.addStretch()
         layout.addLayout(controls)
 
@@ -193,8 +210,19 @@ class GaitImuDock(QtWidgets.QDockWidget):
 
         self.segment_combo.currentTextChanged.connect(self._rebuild_readers)
         self.signal_combo.currentTextChanged.connect(self._rebuild_readers)
+        self.window_combo.currentIndexChanged.connect(self._on_window_changed)
+        self._update_title()
         self._rebuild_readers()
         self.setWidget(container)
+
+    def _update_title(self):
+        self.setWindowTitle(f'IMU (±{self.half_window_s:g} s)')
+
+    def _on_window_changed(self, index: int):
+        self.half_window_s = float(self.window_combo.itemData(index))
+        QtCore.QSettings(*_SETTINGS).setValue(_SETTINGS_KEY, self.half_window_s)
+        self._update_title()
+        self._on_time_changed(self.playback_engine.current_toa_s)
 
     def set_event_source(self, timeline: GaitEventTimelineDock):
         """Overlay gait events from the timeline on the IMU plots, updating as they change."""
@@ -253,10 +281,10 @@ class GaitImuDock(QtWidgets.QDockWidget):
         events = []
         if self._event_source is not None:
             events = self._event_source.events_in_range(
-                current_toa_s - IMU_HALF_WINDOW_S, current_toa_s + IMU_HALF_WINDOW_S
+                current_toa_s - self.half_window_s, current_toa_s + self.half_window_s
             )
         for plot in self.plots.values():
-            plot.update(current_toa_s, t0)
+            plot.update(current_toa_s, t0, self.half_window_s)
             plot.draw_events(events, t0)
 
     def showEvent(self, event):
