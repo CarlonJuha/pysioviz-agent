@@ -15,6 +15,7 @@ Interaction:
   annotations; accepted events keep their provenance ('accepted:...', 'corrected:...' once edited).
 """
 
+import csv
 from dataclasses import dataclass
 import os
 import time
@@ -328,6 +329,55 @@ class ActivitySegment:
     track: int = 0
 
 
+def _read_activities_hdf5(file_path: str) -> List[ActivitySegment]:
+    """Activities from an HDF5 'annotations' dataset (label, task_start, task_end[, track | row])."""
+    with h5py.File(file_path, 'r') as hdf5:
+        if 'annotations' not in hdf5:
+            raise KeyError("No 'annotations' dataset found.")
+        data = hdf5['annotations'][:]
+    names = data.dtype.names or ()
+    track_field = 'track' if 'track' in names else ('row' if 'row' in names else None)
+    segments = []
+    for row in data:
+        label = row['label'].decode('utf-8') if isinstance(row['label'], bytes) else str(row['label'])
+        start, end = float(row['task_start']), float(row['task_end'])
+        if end > start:
+            segments.append(ActivitySegment(label, start, end, int(row[track_field]) if track_field else 0))
+    return segments
+
+
+# CSV column names accepted for each field (case-insensitive): RevalExo dataset names and the HDF5 field names
+_CSV_COLUMNS = {
+    'label': ('task', 'label', 'activity'),
+    'start': ('start_toa_s', 'task_start'),
+    'end': ('end_toa_s', 'task_end'),
+    'track': ('track', 'row'),
+}
+
+
+def _read_activities_csv(file_path: str) -> List[ActivitySegment]:
+    """Activities from a CSV with a label column (Task) and absolute start / end times in seconds
+    (Start_toa_s, End_toa_s), as in the RevalExo dataset annotations.csv; an optional Track column sets the tier."""
+    with open(file_path, newline='', encoding='utf-8-sig') as f:
+        reader = csv.DictReader(f)
+        header = {name.strip().lower(): name for name in (reader.fieldnames or ())}
+        cols = {key: next((header[c] for c in options if c in header), None) for key, options in _CSV_COLUMNS.items()}
+        missing = [key for key in ('label', 'start', 'end') if cols[key] is None]
+        if missing:
+            raise KeyError(f'CSV needs the columns Task, Start_toa_s and End_toa_s (found: {", ".join(header.values())})')
+        segments = []
+        for row in reader:
+            label = (row[cols['label']] or '').strip()
+            try:
+                start, end = float(row[cols['start']]), float(row[cols['end']])
+            except (TypeError, ValueError):
+                continue
+            if label and end > start:
+                track = int(float(row[cols['track']])) if cols['track'] and row[cols['track']] not in (None, '') else 0
+                segments.append(ActivitySegment(label, start, end, track))
+    return segments
+
+
 def _activity_color(label: str) -> str:
     """Same label colors as the standard PysioViz annotation timeline."""
     if label in DEFAULT_ACTIVITIES:
@@ -475,7 +525,8 @@ class GaitEventTimelineDock(QtWidgets.QDockWidget):
         activity_row.setSpacing(6)
 
         self.btn_load_activities = QtWidgets.QPushButton('📂 Activities')
-        self.btn_load_activities.setToolTip('Load activity annotations (HDF5 saved by the standard PysioViz tool)')
+        self.btn_load_activities.setToolTip('Load activity annotations (HDF5 saved by the standard PysioViz tool, '
+                                            'or a RevalExo annotations.csv)')
         self.btn_load_activities.clicked.connect(self._on_load_activities_dialog)
         activity_row.addWidget(self.btn_load_activities)
 
@@ -769,22 +820,12 @@ class GaitEventTimelineDock(QtWidgets.QDockWidget):
 
     def load_activities(self, file_path: str) -> int:
         """Load activity intervals from an HDF5 'annotations' dataset (standard PysioViz format:
-        label, task_start, task_end[, track]). Replaces any loaded activities; returns the count."""
-        with h5py.File(file_path, 'r') as hdf5:
-            if 'annotations' not in hdf5:
-                raise KeyError("No 'annotations' dataset found.")
-            data = hdf5['annotations'][:]
-
-        names = data.dtype.names or ()
-        track_field = 'track' if 'track' in names else ('row' if 'row' in names else None)
-        segments = []
-        for row in data:
-            label = row['label'].decode('utf-8') if isinstance(row['label'], bytes) else str(row['label'])
-            start, end = float(row['task_start']), float(row['task_end'])
-            if end <= start:
-                continue
-            track = int(row[track_field]) if track_field else 0
-            segments.append(ActivitySegment(label=label, start_toa_s=start, end_toa_s=end, track=track))
+        label, task_start, task_end[, track]) or a CSV file (RevalExo dataset format: Task, Start_toa_s,
+        End_toa_s[, Track]). Replaces any loaded activities; returns the count."""
+        if file_path.lower().endswith('.csv'):
+            segments = _read_activities_csv(file_path)
+        else:
+            segments = _read_activities_hdf5(file_path)
         segments.sort(key=lambda s: (s.start_toa_s, s.track))
 
         self._activities = segments
@@ -919,7 +960,7 @@ class GaitEventTimelineDock(QtWidgets.QDockWidget):
 
     def _on_load_activities_dialog(self):
         file_path, _ = QtWidgets.QFileDialog.getOpenFileName(
-            self, 'Load Activity Annotations HDF5', '', 'HDF5 Files (*.hdf5)'
+            self, 'Load Activity Annotations', '', 'Activity annotations (*.hdf5 *.csv);;HDF5 Files (*.hdf5);;CSV Files (*.csv)'
         )
         if not file_path:
             return

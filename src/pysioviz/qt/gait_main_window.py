@@ -31,7 +31,7 @@ class GaitMainWindow(PysiovizMainWindow):
     _SETTING_CROP = 'timeline/crop_to_activities'
 
     # Annotation files loaded automatically from the session folder (first match for activities)
-    ACTIVITY_FILES = ('annotations_tasks.hdf5', 'annotations.hdf5')
+    ACTIVITY_FILES = ('annotations_tasks.hdf5', 'annotations.hdf5', 'annotations.csv')
     GAIT_EVENTS_FILE = 'gait_events.hdf5'
 
     # Autosave of gait events to the session's gait events file
