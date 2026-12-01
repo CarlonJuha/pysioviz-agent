@@ -97,6 +97,10 @@ class Session:
         except OSError:
             return []
 
+    def pending_videos(self) -> List[str]:
+        """Videos without a verified proxy yet."""
+        return [v for v in self.videos() if not os.path.exists(os.path.join(self.local, v + '.verified'))]
+
     def managed_files(self) -> List[str]:
         return [os.path.join(self.src, f) for f in self.videos() + [s for s in SMALL_FILES
                                                                     if os.path.exists(os.path.join(self.src, s))]]
@@ -127,6 +131,10 @@ class Worker(QtCore.QObject):
         self._lock = threading.Lock()
         self._cancel = threading.Event()
         self._proc: Optional[subprocess.Popen] = None
+        # Prefetch: while one video encodes, a reader thread pulls the next original so OneDrive downloads it now
+        self._want: Optional[str] = None
+        self._want_evt, self._stop = threading.Event(), threading.Event()
+        self._fetched: set = set()
 
     def cancel(self):
         self._cancel.set()
@@ -145,7 +153,44 @@ class Worker(QtCore.QObject):
         with self._lock:
             return self.queue.pop(0) if self.queue else None
 
+    def _prefetch_loop(self):
+        while not (self._cancel.is_set() or self._stop.is_set()):
+            if not self._want_evt.wait(1.0):
+                continue
+            self._want_evt.clear()
+            path = self._want
+            if not path or path in self._fetched:
+                continue
+            self._fetched.add(path)
+            if on_device(path):
+                continue
+            self.log.emit(f'prefetching {os.path.basename(os.path.dirname(path))}/{os.path.basename(path)} '
+                          '(OneDrive downloads it while the current video encodes)')
+            try:
+                with open(path, 'rb') as f:  # read-only
+                    while not (self._cancel.is_set() or self._stop.is_set()) and f.read(8 << 20):
+                        pass
+            except OSError as e:
+                self.log.emit(f'prefetch of {os.path.basename(path)} failed ({e}); it is downloaded when encoded')
+
+    def _prefetch(self, path: Optional[str]):
+        if path:
+            self._want = path
+            self._want_evt.set()
+
+    def _next_original(self, s: Session, pending: List[str], v: str) -> Optional[str]:
+        """The original encoded after video v: the next one of this session, else the first of the next queued one."""
+        i = pending.index(v)
+        if i + 1 < len(pending):
+            return os.path.join(s.src, pending[i + 1])
+        with self._lock:
+            nxt = self.queue[0] if self.queue else None
+        nxt_pending = nxt.pending_videos() if nxt is not None else []
+        return os.path.join(nxt.src, nxt_pending[0]) if nxt_pending else None
+
     def run(self):
+        prefetcher = threading.Thread(target=self._prefetch_loop, daemon=True)
+        prefetcher.start()
         try:
             while not self._cancel.is_set():
                 s = self._next()
@@ -156,6 +201,8 @@ class Worker(QtCore.QObject):
                 except Exception as e:  # keep going with the rest of the queue
                     self.log.emit(f'[{s.name}] FAILED: {e}')
         finally:
+            self._stop.set()
+            prefetcher.join(5)
             self.done.emit()
 
     def _build(self, s: Session):
@@ -172,12 +219,12 @@ class Worker(QtCore.QObject):
             if os.path.exists(ann) and not os.path.exists(os.path.join(s.local, 'annotations.csv')):
                 shutil.copyfile(ann, os.path.join(s.local, 'annotations.csv'))
                 self.log.emit(f'[{s.name}] added activity annotations of {s.public_subject}')
-        for v in s.videos():
+        pending = s.pending_videos()  # the first one is read by ffmpeg itself
+        for v in pending:
             if self._cancel.is_set():
                 return
             src, dst = os.path.join(s.src, v), os.path.join(s.local, v)
-            if os.path.exists(dst + '.verified'):
-                continue
+            self._prefetch(self._next_original(s, pending, v))
             self.log.emit(f'[{s.name}] {v}: making 540p proxy (reads the original; OneDrive downloads it)')
             tmp = dst + '.part.mkv'
             self._proc = subprocess.Popen([tool('ffmpeg'), '-y', '-v', 'error', '-i', src, *PROXY_ARGS, tmp],
