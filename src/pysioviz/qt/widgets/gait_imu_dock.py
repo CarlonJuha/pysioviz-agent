@@ -33,6 +33,10 @@ IMU_HALF_WINDOW_MIN_S, IMU_HALF_WINDOW_MAX_S = 0.5, 30.0
 WHEEL_ZOOM_FACTOR = 1.15
 _SETTINGS = ('KU Leuven eMedia Lab', 'PysioViz-Gait')
 _SETTINGS_KEY = 'imu/half_window_s'
+_SETTINGS_FOLLOW_KEY = 'imu/follow_timeline'
+# Window combo entry that makes the IMU plots show the annotation timeline's visible range
+FOLLOW_TIMELINE_DATA = 0.0
+LEFT_AXIS_WIDTH_PX = 64  # shared with the annotation timeline so both time axes line up
 
 TRACKERS_GROUP = 'mvn-analyze/xsens-motion-trackers'
 TIME_DATASET_CANDIDATES = ('toa_s', 'process_time_s')
@@ -114,6 +118,12 @@ class _SidePlot:
             self.widget.plot(name=name, pen=pg.mkPen(color=color, width=1.5))
             for name, color in zip(AXIS_NAMES, AXIS_COLORS)
         ]
+        for c in self.curves:  # long ranges (timeline zoomed out): draw min/max per pixel
+            c.setDownsampling(auto=True, method='peak')
+            c.setClipToView(True)
+            # Moving the cursor repaints the plot: reuse the drawn curve instead of re-rendering every sample
+            c.setCacheMode(QtWidgets.QGraphicsItem.CacheMode.DeviceCoordinateCache)
+        self._shown_key = None  # (lo, hi, reader) of the data currently plotted
 
         self.cursor = pg.InfiniteLine(angle=90, movable=False, pen=pg.mkPen('#38bdf8', width=1.8))
         self.widget.addItem(self.cursor)
@@ -174,26 +184,28 @@ class _SidePlot:
         else:
             self._sugg_label.hide()
 
-    def update(self, current_toa_s: float, t0: float, half_window_s: float = IMU_HALF_WINDOW_S):
-        center_rel = current_toa_s - t0
-        self.widget.setXRange(center_rel - half_window_s, center_rel + half_window_s, padding=0.0)
-        self.cursor.setValue(center_rel)
+    def update(self, current_toa_s: float, t0: float, lo: float, hi: float) -> bool:
+        """Show [lo, hi] (absolute ToA) with the cursor at current_toa_s. The samples are only re-read when the range
+        or the stream changed. Returns True if the plotted range changed."""
+        self.cursor.setValue(current_toa_s - t0)
+        key = (round(lo, 4), round(hi, 4), id(self.reader))
+        if key == self._shown_key:
+            return False
+        self._shown_key = key
+        self.widget.setXRange(lo - t0, hi - t0, padding=0.0)
 
         toas, vals = (None, None)
-        # Skip the read entirely outside the recording: the paged reader would otherwise reload a page each frame
-        if (
-            self.reader is not None
-            and self.reader.min_toa_s - half_window_s <= current_toa_s <= self.reader.max_toa_s + half_window_s
-        ):
-            toas, vals = self.reader.get_data_window(current_toa_s, 2.0 * half_window_s)
+        # Skip the read entirely outside the recording
+        if self.reader is not None and self.reader.min_toa_s <= hi and lo <= self.reader.max_toa_s:
+            toas, vals = self.reader.get_data_window((lo + hi) / 2.0, hi - lo)
 
         if toas is None or toas.size == 0:
             for c in self.curves:
                 c.setData([], [])
             self.message.setText('No IMU data at this time' if self.reader is not None else 'No IMU stream')
-            self.message.setPos(center_rel, 0.0)
+            self.message.setPos((lo + hi) / 2.0 - t0, 0.0)
             self.widget.setYRange(-1, 1, padding=0.0)  # pyrefly: ignore [bad-keyword-argument]
-            return
+            return True
 
         self.message.setText('')
         rel = toas - t0
@@ -201,6 +213,7 @@ class _SidePlot:
             if ch < vals.shape[1]:
                 curve.setData(rel, vals[:, ch])
         self.widget.enableAutoRange(axis='y', enable=True)
+        return True
 
 
 class GaitImuDock(QtWidgets.QDockWidget):
@@ -223,6 +236,8 @@ class GaitImuDock(QtWidgets.QDockWidget):
                 self.half_window_s = saved
         except (TypeError, ValueError):
             pass
+        self.follow_timeline = QtCore.QSettings(*_SETTINGS).value(_SETTINGS_FOLLOW_KEY, True, type=bool)
+        self._overlay_key = None  # (lo, hi) the event / suggestion overlay was drawn for
 
         self._drag_start_toa: Optional[float] = None
         self._build_ui()
@@ -264,8 +279,10 @@ class GaitImuDock(QtWidgets.QDockWidget):
         controls.addWidget(self.signal_combo)
         controls.addWidget(QtWidgets.QLabel('Window:'))
         self.window_combo = QtWidgets.QComboBox()
-        self.window_combo.setToolTip('Seconds shown before and after the current time '
-                                     '(or use the mouse wheel over the traces; drag the traces to scrub)')
+        self.window_combo.setToolTip('Timeline range: the same time range as the annotation timeline (wheel over the '
+                                     'traces zooms both). ±N s: seconds before and after the current time (wheel '
+                                     'changes it). Drag the traces to scrub.')
+        self.window_combo.addItem('Timeline range', FOLLOW_TIMELINE_DATA)
         for w in IMU_HALF_WINDOW_CHOICES_S:
             self.window_combo.addItem(f'±{w:g} s', w)
         self._select_window_item()
@@ -286,18 +303,22 @@ class GaitImuDock(QtWidgets.QDockWidget):
         self.setWidget(container)
 
     def _update_title(self):
-        self.setWindowTitle(f'IMU (±{self.half_window_s:.3g} s)')
+        self.setWindowTitle('IMU (timeline range)' if self.follow_timeline else f'IMU (±{self.half_window_s:.3g} s)')
 
     def _select_window_item(self):
         """Select the Window entry of the current value, adding a 'custom' entry for wheel-zoomed values."""
         self.window_combo.blockSignals(True)
-        idx = next((i for i in range(self.window_combo.count())
+        if self.follow_timeline:
+            self.window_combo.setCurrentIndex(0)
+            self.window_combo.blockSignals(False)
+            return
+        idx = next((i for i in range(1, self.window_combo.count())
                     if abs(float(self.window_combo.itemData(i)) - self.half_window_s) < 1e-6), -1)
         if idx < 0:
-            for i in reversed(range(self.window_combo.count())):  # drop a previous custom entry
+            for i in reversed(range(1, self.window_combo.count())):  # drop a previous custom entry
                 if float(self.window_combo.itemData(i)) not in IMU_HALF_WINDOW_CHOICES_S:
                     self.window_combo.removeItem(i)
-            pos = sum(1 for w in IMU_HALF_WINDOW_CHOICES_S if w < self.half_window_s)
+            pos = 1 + sum(1 for w in IMU_HALF_WINDOW_CHOICES_S if w < self.half_window_s)
             self.window_combo.insertItem(pos, f'±{self.half_window_s:.3g} s', self.half_window_s)
             idx = pos
         self.window_combo.setCurrentIndex(idx)
@@ -305,18 +326,52 @@ class GaitImuDock(QtWidgets.QDockWidget):
 
     def set_half_window(self, half_window_s: float):
         self.half_window_s = float(min(IMU_HALF_WINDOW_MAX_S, max(IMU_HALF_WINDOW_MIN_S, half_window_s)))
-        QtCore.QSettings(*_SETTINGS).setValue(_SETTINGS_KEY, self.half_window_s)
+        self.follow_timeline = False
+        settings = QtCore.QSettings(*_SETTINGS)
+        settings.setValue(_SETTINGS_KEY, self.half_window_s)
+        settings.setValue(_SETTINGS_FOLLOW_KEY, False)
+        self._select_window_item()
+        self._update_title()
+        self._on_time_changed(self.playback_engine.current_toa_s)
+
+    def set_follow_timeline(self, follow: bool = True):
+        """Show the annotation timeline's visible range instead of a window around the current time."""
+        self.follow_timeline = bool(follow)
+        QtCore.QSettings(*_SETTINGS).setValue(_SETTINGS_FOLLOW_KEY, self.follow_timeline)
         self._select_window_item()
         self._update_title()
         self._on_time_changed(self.playback_engine.current_toa_s)
 
     def _on_window_changed(self, index: int):
-        self.set_half_window(float(self.window_combo.itemData(index)))
+        value = float(self.window_combo.itemData(index))
+        if value == FOLLOW_TIMELINE_DATA:
+            self.set_follow_timeline(True)
+        else:
+            self.set_half_window(value)
+
+    def _following(self) -> bool:
+        return self.follow_timeline and self._event_source is not None
+
+    def _visible_range(self, current_toa_s: float):
+        if self._following():
+            return self._event_source.visible_range()
+        return current_toa_s - self.half_window_s, current_toa_s + self.half_window_s
 
     def _on_wheel(self, delta: float):
-        """Wheel up narrows the window (zoom in), wheel down widens it."""
-        if delta:
-            self.set_half_window(self.half_window_s * WHEEL_ZOOM_FACTOR ** (-delta / 120.0))
+        """Wheel up zooms in, wheel down out: the timeline (and with it these traces) when following the timeline,
+        otherwise the window around the current time."""
+        if not delta:
+            return
+        factor = WHEEL_ZOOM_FACTOR ** (-delta / 120.0)
+        if self._following():
+            plot = self._event_source.plot_widget
+            lo, hi = plot.getViewBox().viewRange()[0]
+            c = self.playback_engine.current_toa_s - self.playback_engine.min_toa_s
+            if not lo <= c <= hi:
+                c = (lo + hi) / 2.0
+            plot.setXRange(c + (lo - c) * factor, c + (hi - c) * factor, padding=0.0)
+        else:
+            self.set_half_window(self.half_window_s * factor)
 
     def _on_drag(self, phase: str, dx_rel_s: float):
         """Left-drag over the traces: scrub the playhead by the dragged time (traces follow the mouse)."""
@@ -334,10 +389,21 @@ class GaitImuDock(QtWidgets.QDockWidget):
     def set_event_source(self, timeline: GaitEventTimelineDock):
         """Overlay gait events from the timeline on the IMU plots, updating as they change."""
         self._event_source = timeline
-        refresh = lambda *_: self._on_time_changed(self.playback_engine.current_toa_s)
+
+        def refresh(*_):
+            self._overlay_key = None  # events changed: redraw the overlay
+            self._on_time_changed(self.playback_engine.current_toa_s)
+
         timeline.events_changed.connect(refresh)
         timeline.layers_changed.connect(refresh)
         timeline.suggestion_changed.connect(refresh)
+        timeline.plot_widget.getViewBox().sigXRangeChanged.connect(
+            lambda *_: self._following() and self._on_time_changed(self.playback_engine.current_toa_s))
+        # Equal left axis widths: the same time sits at the same horizontal position in both docks
+        for axis in [timeline.plot_widget.getAxis('left')] + [p.widget.getAxis('left') for p in self.plots.values()]:
+            axis.setWidth(LEFT_AXIS_WIDTH_PX)
+        self._select_window_item()
+        self._update_title()
 
     def set_source(self, hdf5_path: str) -> bool:
         """Attach an mvn-analyze HDF5 file; returns False if it has no motion tracker data."""
@@ -381,24 +447,35 @@ class GaitImuDock(QtWidgets.QDockWidget):
                 value_dataset_path=f'{TRACKERS_GROUP}/{ds_name}',
                 toa_dataset_path=self._time_ds,
                 segment_index=self._tracker_names.index(tracker),
+                page_duration_s=1e7,  # whole stream (small): the timeline range can span the session
             )
+        self._overlay_key = None
         self._on_time_changed(self.playback_engine.current_toa_s)
 
     def _on_time_changed(self, current_toa_s: float):
         if not self.isVisible():
             return
         t0 = self.playback_engine.min_toa_s
+        lo, hi = self._visible_range(current_toa_s)
+        for plot in self.plots.values():
+            plot.update(current_toa_s, t0, lo, hi)
+        # The overlay only changes with the range or the events (not with the cursor while following the timeline)
+        key = (round(lo, 4), round(hi, 4))
+        if key == self._overlay_key:
+            return
+        self._overlay_key = key
         events, suggestions, current = [], [], None
         if self._event_source is not None:
-            lo, hi = current_toa_s - self.half_window_s, current_toa_s + self.half_window_s
             events = self._event_source.events_in_range(lo, hi)
             suggestions = self._event_source.pending_suggestions(lo, hi)
             current = self._event_source.current_suggestion
         for plot in self.plots.values():
-            plot.update(current_toa_s, t0, self.half_window_s)
             plot.draw_events(events, t0)
             plot.draw_suggestions(suggestions, current, t0)
 
     def showEvent(self, event):
         super().showEvent(event)
+        self._overlay_key = None
+        for plot in self.plots.values():
+            plot._shown_key = None
         self._on_time_changed(self.playback_engine.current_toa_s)
