@@ -122,7 +122,9 @@ class Worker(QtCore.QObject):
 
     def __init__(self, sessions: List[Session], public_raw: str, free_after: bool):
         super().__init__()
-        self.sessions, self.public_raw, self.free_after = sessions, public_raw, free_after
+        self.queue, self.public_raw, self.free_after = list(sessions), public_raw, free_after
+        self._seen = {q.name for q in self.queue}  # queued, running or done in this run
+        self._lock = threading.Lock()
         self._cancel = threading.Event()
         self._proc: Optional[subprocess.Popen] = None
 
@@ -131,12 +133,28 @@ class Worker(QtCore.QObject):
         if self._proc is not None and self._proc.poll() is None:
             self._proc.kill()
 
+    def add(self, sessions: List[Session]) -> List[Session]:
+        """Queue more sessions while running (called from the GUI thread); returns the newly queued ones."""
+        with self._lock:
+            new = [s for s in sessions if s.name not in self._seen]
+            self._seen.update(s.name for s in new)
+            self.queue.extend(new)
+            return new
+
+    def _next(self) -> Optional[Session]:
+        with self._lock:
+            return self.queue.pop(0) if self.queue else None
+
     def run(self):
         try:
-            for s in self.sessions:
-                if self._cancel.is_set():
+            while not self._cancel.is_set():
+                s = self._next()
+                if s is None:
                     break
-                self._build(s)
+                try:
+                    self._build(s)
+                except Exception as e:  # keep going with the rest of the queue
+                    self.log.emit(f'[{s.name}] FAILED: {e}')
         finally:
             self.done.emit()
 
@@ -224,7 +242,8 @@ class SessionCacheWindow(QtWidgets.QMainWindow):
         self.btn_free = QtWidgets.QPushButton('Free up space')
         self.btn_free.setToolTip("OneDrive 'Free up space': back to cloud-only (content and cloud copy unchanged)")
         self.btn_make = QtWidgets.QPushButton('Make local session')
-        self.btn_make.setToolTip('Copy the small files and make verified 540p proxies of all camera videos')
+        self.btn_make.setToolTip('Copy the small files and make verified 540p proxies of all camera videos; '
+                                 'click again while busy to queue more sessions')
         self.chk_free_after = QtWidgets.QCheckBox('Free each original after its proxy is verified')
         self.btn_cancel = QtWidgets.QPushButton('Cancel')
         self.btn_cancel.setEnabled(False)
@@ -307,28 +326,31 @@ class SessionCacheWindow(QtWidgets.QMainWindow):
 
     def _make(self):
         sel = self._selected()
-        if not sel or self._thread is not None:
+        if not sel:
             return
+        if self._worker is not None:
+            new = self._worker.add(sel)
+            self.log.appendPlainText('Queued: ' + (', '.join(s.name for s in new) or 'nothing new (already queued, running or done)'))
+            return
+        self.log.appendPlainText('Starting: ' + ', '.join(s.name for s in sel))
         self._worker = Worker(sel, self.public_raw, self.chk_free_after.isChecked())
         self._thread = QtCore.QThread(self)
         self._worker.moveToThread(self._thread)
         self._thread.started.connect(self._worker.run)
         self._worker.log.connect(self.log.appendPlainText)
         self._worker.done.connect(self._finished)
-        self.btn_make.setEnabled(False)
         self.btn_cancel.setEnabled(True)
         self._thread.start()
 
     def _cancel(self):
         if self._worker is not None:
             self._worker.cancel()
-            self.log.appendPlainText('Cancelling after the current step...')
+            self.log.appendPlainText('Cancelling: stops the current video and clears the queue (verified proxies are kept)...')
 
     def _finished(self):
         self._thread.quit()
         self._thread.wait()
         self._thread = self._worker = None
-        self.btn_make.setEnabled(True)
         self.btn_cancel.setEnabled(False)
         self.refresh()
 
