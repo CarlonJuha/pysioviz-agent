@@ -111,4 +111,4 @@ docstring-code-format = true
 where = ["src"]
 
 [tool.setuptools.package-data]
-pysioviz = ["assets/*"]
+pysioviz = ["assets/*", "qt/assets/*.npz", "qt/assets/*.md"]

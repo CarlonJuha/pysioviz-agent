@@ -4,6 +4,7 @@ Independently dockable and tileable 3D OpenGL viewport.
 """
 
 import ast
+from pathlib import Path
 from typing import Optional
 import numpy as np
 import h5py
@@ -162,6 +163,88 @@ def bone_rotation(direction: np.ndarray) -> np.ndarray:
     return np.column_stack([x, np.cross(z, x), z])
 
 
+
+# Two-sided headlight shading: a key light from the upper left of the camera plus ambient, independent of the triangle
+# winding. (pyqtgraph's built-in 'shaded' program lights surfaces that face away from the camera.)
+_BODY_SHADER = None
+
+
+def body_shader():
+    global _BODY_SHADER
+    if _BODY_SHADER is None:
+        from pyqtgraph.opengl import shaders
+        _BODY_SHADER = shaders.ShaderProgram('pysioviz_body_headlight', [
+            shaders.VertexShader("""
+                varying vec3 normal;
+                void main() {
+                    normal = normalize(gl_NormalMatrix * gl_Normal);
+                    gl_FrontColor = gl_Color;
+                    gl_BackColor = gl_Color;
+                    gl_Position = ftransform();
+                }
+            """),
+            shaders.FragmentShader("""
+                varying vec3 normal;
+                void main() {
+                    float key = abs(dot(normal, normalize(vec3(-0.4, 0.5, 1.0))));
+                    float rim = pow(1.0 - abs(normal.z), 3.0);
+                    vec4 color = gl_Color;
+                    color.rgb = color.rgb * (0.32 + 0.68 * key) + vec3(0.10) * rim;
+                    gl_FragColor = color;
+                }
+            """),
+        ])
+    return _BODY_SHADER
+
+
+# ---- Skinned lower-body mesh (MakeHuman base mesh, CC0; built by scripts/build_lower_body_mesh.py) -----------------
+BODY_MESH_PATH = Path(__file__).resolve().parents[1] / 'assets' / 'lower_body_mesh.npz'
+SKIN_TINT = 0.45  # mix of the side colour into a neutral skin tone (0 = no side colour)
+SKIN_BASE = np.array([0.80, 0.72, 0.66, 1.0])
+
+
+class SkinnedLowerBody:
+    """Linear blend skinning of the lower-body mesh with Xsens segment positions and orientations.
+
+    For segment s with recorded origin p_s and orientation R_s, a vertex v with weights w_s moves to
+    sum_s w_s (R_s u_s + p_s), where u_s = R0_s^T (v_rest - o_s) is the vertex in the segment's rest frame, scaled per
+    segment so the mesh limb lengths match the recording."""
+
+    def __init__(self, names: list, first_positions: np.ndarray):
+        z = np.load(BODY_MESH_PATH)
+        segs = [str(x) for x in z['segments']]
+        self.seg_index = [names.index(sg) for sg in segs]  # pose stream index of each mesh segment
+        v, w, origins, r0 = z['vertices'].astype(np.float64), z['weights'], z['origins'], z['rest_rotations']
+        rest_thigh, rest_shank, rest_foot, rest_hips = [float(x) for x in z['rest_lengths']]
+        p = first_positions[self.seg_index]
+        scale = np.ones((len(segs), 3))
+        for side in ('Right', 'Left'):
+            i = segs.index(f'{side} Upper Leg')
+            scale[i, 2] = np.linalg.norm(p[i + 1] - p[i]) / rest_thigh
+            scale[i + 1, 2] = np.linalg.norm(p[i + 2] - p[i + 1]) / rest_shank
+            scale[i + 2] = scale[i + 3] = np.linalg.norm(p[i + 3] - p[i + 2]) / rest_foot
+        hips = np.linalg.norm(p[segs.index('Left Upper Leg')] - p[segs.index('Right Upper Leg')])
+        scale[0, 1] = hips / rest_hips
+        self.parts = []  # (segment k, vertex indices, local coords (n, 3), weights (n, 1))
+        for k in range(len(segs)):
+            idx = np.nonzero(w[:, k] > 1e-4)[0]
+            local = (v[idx] - origins[k]) @ r0[k] * scale[k]  # R0^T (v - o), row vectors
+            self.parts.append((k, idx, local, w[idx, k:k + 1].astype(np.float64)))
+        self.faces = z['faces'].astype(np.int32)
+        self.n = len(v)
+        side_col = np.array([SIDE_COLORS[side_of(sg)] for sg in segs])
+        col = (w @ side_col) * SKIN_TINT + SKIN_BASE * (1 - SKIN_TINT)
+        col[:, 3] = 1.0
+        self.colors = col.astype(np.float32)
+
+    def pose(self, positions: np.ndarray, quats: np.ndarray) -> np.ndarray:
+        out = np.zeros((self.n, 3))
+        for k, idx, local, wk in self.parts:
+            i = self.seg_index[k]
+            out[idx] += wk * (local @ quat_to_matrix(quats[i]).T + positions[i])
+        return out.astype(np.float32)
+
+
 class Pose3DDock(QtWidgets.QDockWidget):
     """Dockable 3D OpenGL skeleton viewport displaying reconstructed human movement."""
 
@@ -188,6 +271,7 @@ class Pose3DDock(QtWidgets.QDockWidget):
         self._bones = list(XSENS_BONES)
         self._names: list = []
         self._body_items: list = []  # (kind, i, j, GLMeshItem)
+        self._skin: Optional[SkinnedLowerBody] = None
         self._floor_z: Optional[float] = None
 
         # Camera framing settings: aim at skeleton mid-torso, minimal floor, full height
@@ -436,12 +520,26 @@ class Pose3DDock(QtWidgets.QDockWidget):
         for *_, item in self._body_items:
             self.pose_view.removeItem(item)
         self._body_items = []
+        self._skin = None
         if not self._names:
             return
         solid_feet = self._pose_quats is not None
+        if solid_feet and BODY_MESH_PATH.exists():
+            try:
+                first = np.asarray(self._pose_positions[len(self._pose_positions) // 2], dtype=np.float64)
+                self._skin = SkinnedLowerBody(self._names, first.reshape(len(self._names), 3))
+            except (ValueError, KeyError, OSError) as e:  # e.g. a segment set without the lower body
+                print(f'3D pose: no skinned body ({e}); using simple shapes', flush=True)
+        if self._skin is not None:
+            md = gl.MeshData(vertexes=np.zeros((self._skin.n, 3), np.float32), faces=self._skin.faces,
+                             vertexColors=self._skin.colors)
+            item = gl.GLMeshItem(meshdata=md, shader=body_shader(), smooth=True, drawEdges=False, glOptions='opaque')
+            self.pose_view.addItem(item)
+            self._body_items.append(('skin', 0, 0, item))
+            return
 
         def add(kind, i, j, mesh, color):
-            item = gl.GLMeshItem(meshdata=mesh, color=color, shader='shaded', smooth=True, drawEdges=False,
+            item = gl.GLMeshItem(meshdata=mesh, color=color, shader=body_shader(), smooth=True, drawEdges=False,
                                  glOptions='opaque')
             self.pose_view.addItem(item)
             self._body_items.append((kind, i, j, item))
@@ -480,6 +578,9 @@ class Pose3DDock(QtWidgets.QDockWidget):
             if self._pose_quats is None:
                 return float(np.nanpercentile(pos[:, feet, 2], 1)) - 0.02
             quats = np.asarray(self._pose_quats[::step], dtype=np.float64).reshape(-1, n_seg, 4)
+            if self._skin is not None:
+                return float(np.nanpercentile([self._skin.pose(pos[k], quats[k])[:, 2].min()
+                                               for k in range(len(pos))], 1))
             soles = []
             for i in feet:
                 box = FOOT_BOX if self._names[i].endswith(' Foot') else TOE_BOX
@@ -493,6 +594,10 @@ class Pose3DDock(QtWidgets.QDockWidget):
 
     def _render_body(self, pts: np.ndarray, quats: Optional[np.ndarray]):
         for kind, i, j, item in self._body_items:
+            if kind == 'skin':
+                item.setMeshData(vertexes=self._skin.pose(pts.astype(np.float64), quats), faces=self._skin.faces,
+                                 vertexColors=self._skin.colors, smooth=True)
+                continue
             if kind == 'bone':
                 d = pts[j] - pts[i]
                 length = float(np.linalg.norm(d))
