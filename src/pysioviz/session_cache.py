@@ -410,7 +410,7 @@ class SessionCacheWindow(QtWidgets.QMainWindow):
         sel = self._selected()
         if not sel:
             return
-        cmd = f'uv run pysioviz-gait --base-path "{sel[0].local}"'
+        cmd = f'uv run --extra tvs-tcn pysioviz-gait --base-path "{sel[0].local}"'
         QtWidgets.QApplication.clipboard().setText(cmd)
         self.log.appendPlainText(f'Copied: {cmd}')
 
