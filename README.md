@@ -85,6 +85,7 @@ The **Auto Annotation** pane (tabbed with Notes; **Gait → Auto Annotation Pane
 | gaitmap Herzer events | Foot IMU, strides from ZUPT stance ends (or Barth DTW) | IC, TC | `gaitmap` |
 | gaitmap Rampp events | Foot IMU, Barth DTW strides | IC, TC | `gaitmap_mad` |
 | MP-DTW (Voisard) | Foot tracker sagittal gyration + jerk of the gravity-free acceleration; per trial (activity, or 40 s chunks) the most repeated stride is found with a matrix profile, annotated by DTW against a model stride and used as the template for all strides (own implementation of Voisard et al. 2024) | IC, TC | — |
+| TVS TCN (deep learning) | Raw foot tracker accelerometer + gyroscope, gaitmap-aligned over the whole session; temporal convolutional network (Romijnders et al. 2023) retrained on the 106 Mobilise-D TVS participants with INDIP reference events. Always analyses the whole recording (about 30 s, then cached); offline only | IC, TC | `torch`, `gaitmap_mad` |
 
 The foot IMU is the raw Xsens foot tracker signal rotated into the anatomical foot frame using Xsens' own sensor and segment orientations, then converted to gaitmap's foot body frame. Choose the feet and what to analyse (whole recording, timeline range, all or filtered activities, current activity, visible range), set the parameters and run; the run's method, parameters, scope and library versions are stored with the layer.
 
@@ -103,9 +104,12 @@ gaitmap is optional. It pins `numpy<2.1` and `pandas<2.4`:
 ```bash
 uv sync --extra gaitmap        # gaitmap (MIT): ZUPT and Herzer methods
 uv sync --extra gaitmap-mad    # also gaitmap_mad (AGPL-3.0): Barth DTW strides and Rampp events
+uv sync --extra tvs-tcn        # TVS TCN deep learning events: torch, gaitmap, gaitmap_mad
 ```
 
 `gaitmap_mad` is licensed AGPL-3.0; distributing PysioViz bundled with it requires an AGPL-compatible license.
+
+The TVS TCN weights (`final_model_aligned.pt`) are not part of the repository: they were trained on Mobilise-D TVS data, whose data-use terms apply. The method looks for them in `$PYSIOVIZ_TVS_TCN_MODEL`, `<session>/gait_models/` and `models/INDIP TCN/`, or select the file in the method's settings. `gait_methods/tvs_tcn_core.py` is an unchanged copy of the inference package's `tvs_tcn.py`, so preprocessing matches training. On P20, against manual video annotation (±250 ms): F1 0.94 for IC and TC, bias +9 to +20 ms, MAE 33–36 ms.
 
 #### Trained gait event CNN
 **Train new model** (shown with the Gait CNN method in the Auto Annotation pane, or `scripts/train_gait_cnn.py`) trains a tiny 1D CNN (about 20k parameters, ensemble of 5) on a session's manual annotations: per foot it sees all seven Xsens IMUs (accelerometer and gyroscope of both feet, shanks and thighs and the pelvis, each in its segment frame and mirrored so one model serves both feet) plus both hip angles at 60 Hz (`--features basic`: only the foot IMU, shank gyroscope and hip flexion) and outputs IC / TC probabilities whose peaks are the events. Activities are grouped into task executions; for tasks annotated in more than one execution, `--leave-out second` (default) holds the later executions out as a test set and reports accuracy against the manual events, next to the foot-pelvis distance and Herzer methods. `--leave-out none` trains on all annotated executions. The model is exported to `<session>/gait_models/*.npz` and runs in the **Gait CNN (trained model)** method with numpy only; the newest model is used unless another is selected, and the pane shows which model and how many events it was trained on. Retrain after adding annotations: running detection alone reuses the existing model. The pane's button trains on all annotated executions (`--leave-out none`) after saving the annotations.

@@ -23,6 +23,7 @@ from pysioviz.gait_methods.foot_pelvis import FootPelvisDistanceMethod
 from pysioviz.gait_methods.leg_separation import LegSeparationMethod
 from pysioviz.gait_methods.mpdtw import MpDtwMethod
 from pysioviz.gait_methods.shank_gyro import ShankGyroMethod
+from pysioviz.gait_methods.tvs_tcn import TvsTcnMethod
 from pysioviz.gait_methods.xsens_data import XsensGaitData, find_mvn_file
 
 METHODS: List[GaitMethod] = [
@@ -35,6 +36,7 @@ METHODS: List[GaitMethod] = [
     RamppEventsMethod(),
     MpDtwMethod(),
     CnnEventsMethod(),
+    TvsTcnMethod(),
 ]
 METHODS_BY_KEY: Dict[str, GaitMethod] = {m.key: m for m in METHODS}
 
