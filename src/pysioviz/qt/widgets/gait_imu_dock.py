@@ -2,13 +2,21 @@
 Gait IMU Dock Widget.
 Left / Right IMU traces (Xsens motion trackers) in a window of a selectable number of
 seconds before and after the current playback time (default IMU_HALF_WINDOW_S, remembered between runs).
+
+Interaction:
+- Mouse wheel over the traces widens / narrows the time window (as zooming the gait event timeline), between
+  IMU_HALF_WINDOW_MIN_S and IMU_HALF_WINDOW_MAX_S; the Window selector shows the current value.
+- Left-drag over the traces scrubs the playhead (grab the traces and slide them), for scrolling quickly.
+- Manual gait events are drawn in their timeline colours. Pending suggestions of the visible method layers (not
+  accepted, not rejected) are drawn as thin dashed lines in the layer colour; the suggestion under review (Gait menu:
+  next / previous suggestion, accept, reject) is drawn thicker with a label.
 """
 
 import ast
 from typing import Dict, List, Optional
 
 import h5py
-from PyQt6 import QtCore, QtWidgets
+from PyQt6 import QtCore, QtGui, QtWidgets
 import pyqtgraph as pg
 
 from pysioviz.qt.paged_sensor_reader import PagedSensorReader
@@ -19,7 +27,10 @@ from pysioviz.qt.widgets.gait_event_timeline_dock import EVENT_TYPES, GaitEventT
 
 # Seconds of IMU samples shown before and after the current time: default and selectable values.
 IMU_HALF_WINDOW_S: float = 2.0
-IMU_HALF_WINDOW_CHOICES_S = (1.0, 1.5, 2.0, 3.0, 5.0)
+IMU_HALF_WINDOW_CHOICES_S = (1.0, 1.5, 2.0, 3.0, 5.0, 10.0)
+IMU_HALF_WINDOW_MIN_S, IMU_HALF_WINDOW_MAX_S = 0.5, 30.0
+# Window change per wheel notch (120 units): factor 1.15 wider / narrower
+WHEEL_ZOOM_FACTOR = 1.15
 _SETTINGS = ('KU Leuven eMedia Lab', 'PysioViz-Gait')
 _SETTINGS_KEY = 'imu/half_window_s'
 
@@ -54,19 +65,44 @@ def _parse_headings(raw) -> List[str]:
     return [r.decode() if isinstance(r, bytes) else str(r) for r in raw]
 
 
+class _ImuViewBox(pg.ViewBox):
+    """View box that turns the wheel into time-window zoom and a left-drag into scrubbing (callbacks of the dock)."""
+
+    def __init__(self, on_wheel, on_drag, **kwargs):
+        super().__init__(**kwargs)
+        self._on_wheel = on_wheel
+        self._on_drag = on_drag
+
+    def wheelEvent(self, ev, axis=None):
+        ev.accept()
+        self._on_wheel(ev.delta())
+
+    def mouseDragEvent(self, ev, axis=None):
+        if ev.button() != QtCore.Qt.MouseButton.LeftButton:
+            ev.ignore()
+            return
+        ev.accept()
+        x_now = self.mapToView(ev.pos()).x()
+        x_start = self.mapToView(ev.buttonDownPos()).x()
+        self._on_drag('start' if ev.isStart() else ('finish' if ev.isFinish() else 'move'), x_start - x_now)
+
+
 class _SidePlot:
     """One plot (Left or Right) with X/Y/Z curves and a cursor at the current time."""
 
-    def __init__(self, side: str, side_name: str):
+    def __init__(self, side: str, side_name: str, on_wheel=None, on_drag=None):
         self.side = side
         self.side_name = side_name
         self.reader: Optional[PagedSensorReader] = None
         self._event_lines: List[pg.InfiniteLine] = []  # reusable pool of gait event markers
+        self._sugg_lines: List[pg.InfiniteLine] = []  # reusable pool of suggestion markers
+        self._sugg_label = pg.TextItem('', color='#f8fafc', anchor=(0, 0), fill=pg.mkBrush('#1e2230d0'))
 
-        self.widget = pg.PlotWidget(axisItems={'bottom': RelativeTimeAxisItem(orientation='bottom')})
+        vb = _ImuViewBox(on_wheel or (lambda d: None), on_drag or (lambda *a: None))
+        self.widget = pg.PlotWidget(viewBox=vb, axisItems={'bottom': RelativeTimeAxisItem(orientation='bottom')})
         self.widget.setBackground('#12131c')
         self.widget.showGrid(x=True, y=True, alpha=0.2)
-        self.widget.setMouseEnabled(x=False, y=False)
+        self.widget.setMouseEnabled(x=False, y=False)  # wheel / drag handled by _ImuViewBox
         self.widget.setMenuEnabled(False)
         self.widget.hideButtons()
         self.widget.enableAutoRange(axis='y', enable=True)
@@ -84,6 +120,9 @@ class _SidePlot:
 
         self.message = pg.TextItem('', color='#64748b', anchor=(0.5, 0.5))
         self.widget.addItem(self.message, ignoreBounds=True)
+        self._sugg_label.setZValue(10)
+        self.widget.addItem(self._sugg_label, ignoreBounds=True)
+        self._sugg_label.hide()
 
     def set_title(self, text: str, unit: str):
         self.widget.setTitle(f"<span style='font-size: 9pt; font-weight: 700; color: #f8fafc;'>{text}</span>")
@@ -105,6 +144,35 @@ class _SidePlot:
                 line.show()
             else:
                 line.hide()
+
+    def draw_suggestions(self, suggestions: list, current, t0: float):
+        """Pending layer detections of this side as thin dashed lines in the layer colour; the suggestion under
+        review (current: (layer, DetectedEvent) or None) thicker, with a label."""
+        mine = [(lay, det) for lay, det in suggestions if det.side == self.side]
+        while len(self._sugg_lines) < len(mine):
+            line = pg.InfiniteLine(angle=90, movable=False)
+            line.setZValue(-4)
+            self.widget.addItem(line, ignoreBounds=True)
+            self._sugg_lines.append(line)
+        cur_det = current[1] if current is not None else None
+        for i, line in enumerate(self._sugg_lines):
+            if i < len(mine):
+                lay, det = mine[i]
+                is_cur = cur_det is not None and det is cur_det
+                line.setPen(pg.mkPen(color=lay.color, width=3.0 if is_cur else 1.2,
+                                     style=QtCore.Qt.PenStyle.SolidLine if is_cur else QtCore.Qt.PenStyle.DashLine))
+                line.setValue(det.toa_s - t0)
+                line.show()
+            else:
+                line.hide()
+        if cur_det is not None and cur_det.side == self.side:
+            short = EVENT_TYPES[cur_det.event_type][0]
+            self._sugg_label.setText(f' {short} · {current[0].name}  (A accept · X reject) ')
+            y_hi = self.widget.getViewBox().viewRange()[1][1]
+            self._sugg_label.setPos(cur_det.toa_s - t0, y_hi)
+            self._sugg_label.show()
+        else:
+            self._sugg_label.hide()
 
     def update(self, current_toa_s: float, t0: float, half_window_s: float = IMU_HALF_WINDOW_S):
         center_rel = current_toa_s - t0
@@ -151,11 +219,12 @@ class GaitImuDock(QtWidgets.QDockWidget):
         self.half_window_s = IMU_HALF_WINDOW_S
         try:
             saved = float(QtCore.QSettings(*_SETTINGS).value(_SETTINGS_KEY, IMU_HALF_WINDOW_S))
-            if saved in IMU_HALF_WINDOW_CHOICES_S:
+            if IMU_HALF_WINDOW_MIN_S <= saved <= IMU_HALF_WINDOW_MAX_S:
                 self.half_window_s = saved
         except (TypeError, ValueError):
             pass
 
+        self._drag_start_toa: Optional[float] = None
         self._build_ui()
         self.playback_engine.time_changed.connect(self._on_time_changed)
         self.playback_engine.range_changed.connect(lambda *_: self._on_time_changed(self.playback_engine.current_toa_s))
@@ -195,15 +264,16 @@ class GaitImuDock(QtWidgets.QDockWidget):
         controls.addWidget(self.signal_combo)
         controls.addWidget(QtWidgets.QLabel('Window:'))
         self.window_combo = QtWidgets.QComboBox()
-        self.window_combo.setToolTip('Seconds shown before and after the current time')
+        self.window_combo.setToolTip('Seconds shown before and after the current time '
+                                     '(or use the mouse wheel over the traces; drag the traces to scrub)')
         for w in IMU_HALF_WINDOW_CHOICES_S:
             self.window_combo.addItem(f'±{w:g} s', w)
-        self.window_combo.setCurrentIndex(IMU_HALF_WINDOW_CHOICES_S.index(self.half_window_s))
+        self._select_window_item()
         controls.addWidget(self.window_combo)
         controls.addStretch()
         layout.addLayout(controls)
 
-        self.plots = {'left': _SidePlot('left', 'Left'), 'right': _SidePlot('right', 'Right')}
+        self.plots = {s: _SidePlot(s, n, self._on_wheel, self._on_drag) for s, n in (('left', 'Left'), ('right', 'Right'))}
         self.plots['right'].widget.setXLink(self.plots['left'].widget)
         for p in self.plots.values():
             layout.addWidget(p.widget, stretch=1)
@@ -216,18 +286,58 @@ class GaitImuDock(QtWidgets.QDockWidget):
         self.setWidget(container)
 
     def _update_title(self):
-        self.setWindowTitle(f'IMU (±{self.half_window_s:g} s)')
+        self.setWindowTitle(f'IMU (±{self.half_window_s:.3g} s)')
 
-    def _on_window_changed(self, index: int):
-        self.half_window_s = float(self.window_combo.itemData(index))
+    def _select_window_item(self):
+        """Select the Window entry of the current value, adding a 'custom' entry for wheel-zoomed values."""
+        self.window_combo.blockSignals(True)
+        idx = next((i for i in range(self.window_combo.count())
+                    if abs(float(self.window_combo.itemData(i)) - self.half_window_s) < 1e-6), -1)
+        if idx < 0:
+            for i in reversed(range(self.window_combo.count())):  # drop a previous custom entry
+                if float(self.window_combo.itemData(i)) not in IMU_HALF_WINDOW_CHOICES_S:
+                    self.window_combo.removeItem(i)
+            pos = sum(1 for w in IMU_HALF_WINDOW_CHOICES_S if w < self.half_window_s)
+            self.window_combo.insertItem(pos, f'±{self.half_window_s:.3g} s', self.half_window_s)
+            idx = pos
+        self.window_combo.setCurrentIndex(idx)
+        self.window_combo.blockSignals(False)
+
+    def set_half_window(self, half_window_s: float):
+        self.half_window_s = float(min(IMU_HALF_WINDOW_MAX_S, max(IMU_HALF_WINDOW_MIN_S, half_window_s)))
         QtCore.QSettings(*_SETTINGS).setValue(_SETTINGS_KEY, self.half_window_s)
+        self._select_window_item()
         self._update_title()
         self._on_time_changed(self.playback_engine.current_toa_s)
+
+    def _on_window_changed(self, index: int):
+        self.set_half_window(float(self.window_combo.itemData(index)))
+
+    def _on_wheel(self, delta: float):
+        """Wheel up narrows the window (zoom in), wheel down widens it."""
+        if delta:
+            self.set_half_window(self.half_window_s * WHEEL_ZOOM_FACTOR ** (-delta / 120.0))
+
+    def _on_drag(self, phase: str, dx_rel_s: float):
+        """Left-drag over the traces: scrub the playhead by the dragged time (traces follow the mouse)."""
+        engine = self.playback_engine
+        if phase == 'start' or self._drag_start_toa is None:
+            self._drag_start_toa = engine.current_toa_s
+            engine.start_scrubbing()
+        target = min(engine.max_toa_s, max(engine.min_toa_s, self._drag_start_toa + dx_rel_s))
+        if phase == 'finish':
+            engine.finish_scrubbing(target)
+            self._drag_start_toa = None
+        else:
+            engine.scrub_to(target)
 
     def set_event_source(self, timeline: GaitEventTimelineDock):
         """Overlay gait events from the timeline on the IMU plots, updating as they change."""
         self._event_source = timeline
-        timeline.events_changed.connect(lambda: self._on_time_changed(self.playback_engine.current_toa_s))
+        refresh = lambda *_: self._on_time_changed(self.playback_engine.current_toa_s)
+        timeline.events_changed.connect(refresh)
+        timeline.layers_changed.connect(refresh)
+        timeline.suggestion_changed.connect(refresh)
 
     def set_source(self, hdf5_path: str) -> bool:
         """Attach an mvn-analyze HDF5 file; returns False if it has no motion tracker data."""
@@ -278,14 +388,16 @@ class GaitImuDock(QtWidgets.QDockWidget):
         if not self.isVisible():
             return
         t0 = self.playback_engine.min_toa_s
-        events = []
+        events, suggestions, current = [], [], None
         if self._event_source is not None:
-            events = self._event_source.events_in_range(
-                current_toa_s - self.half_window_s, current_toa_s + self.half_window_s
-            )
+            lo, hi = current_toa_s - self.half_window_s, current_toa_s + self.half_window_s
+            events = self._event_source.events_in_range(lo, hi)
+            suggestions = self._event_source.pending_suggestions(lo, hi)
+            current = self._event_source.current_suggestion
         for plot in self.plots.values():
             plot.update(current_toa_s, t0, self.half_window_s)
             plot.draw_events(events, t0)
+            plot.draw_suggestions(suggestions, current, t0)
 
     def showEvent(self, event):
         super().showEvent(event)

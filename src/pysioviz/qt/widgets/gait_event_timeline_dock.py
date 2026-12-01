@@ -13,6 +13,9 @@ Interaction:
 - Method layers (automatic detections, see pysioviz.gait_methods) are drawn as read-only lanes at
   the bottom of each foot track. Right-click a lane to accept detected events into the manual
   annotations; accepted events keep their provenance ('accepted:...', 'corrected:...' once edited).
+- Suggestion review: pending detections of the visible layers (not accepted, not rejected) can be stepped through
+  (next / previous), each accepted into the manual track or rejected; rejected detections stay in their layer,
+  drawn grey and dotted, and are saved with it.
 """
 
 import csv
@@ -235,15 +238,22 @@ class MethodLayerLaneItem(pg.GraphicsObject):
         self.side = side
         self.y0, self.y1 = y0, y1
         self._engine = engine
-        self._times: Dict[str, np.ndarray] = {
-            et: np.array(sorted(e.toa_s for e in layer.events if e.side == side and e.event_type == et))
-            for et in EVENT_TYPES
-        }
+        self._times: Dict[str, np.ndarray] = {}
+        self._rejected_times: Dict[str, np.ndarray] = {}
+        self.refresh_rejected()
         stances = sorted((s.start_toa_s, s.end_toa_s) for s in layer.stances if s.side == side)
         self._stances = np.array(stances, dtype=float).reshape(-1, 2)
         self.setZValue(2)
         self.setToolTip(f'{layer.name} ({layer.method_label}) · {SIDES[side][1]}\n'
                         'Right-click to accept events into the manual annotations')
+
+    def refresh_rejected(self):
+        """Split the layer's events of this side into pending / accepted (drawn in colour) and rejected (grey)."""
+        for et in EVENT_TYPES:
+            evs = [e for e in self.layer.events if e.side == self.side and e.event_type == et]
+            self._times[et] = np.array(sorted(e.toa_s for e in evs if not self.layer.is_rejected(e)))
+            self._rejected_times[et] = np.array(sorted(e.toa_s for e in evs if self.layer.is_rejected(e)))
+        self.update()
 
     def boundingRect(self) -> QtCore.QRectF:
         return QtCore.QRectF(0.0, self.y0, max(1.0, self._engine.duration_s), self.y1 - self.y0)
@@ -287,6 +297,19 @@ class MethodLayerLaneItem(pg.GraphicsObject):
             painter.setPen(pen)
             painter.drawLines([QtCore.QLineF(x, self.y0, x, self.y1) for x in rel[lo:hi]])
 
+        grey = QtGui.QPen(QtGui.QColor('#64748b'))
+        grey.setCosmetic(True)
+        grey.setWidthF(1.2)
+        grey.setStyle(QtCore.Qt.PenStyle.DotLine)
+        painter.setPen(grey)
+        for times in self._rejected_times.values():
+            if not len(times):
+                continue
+            rel = times - t0
+            lo, hi = np.searchsorted(rel, [x_lo, x_hi])
+            if hi > lo:
+                painter.drawLines([QtCore.QLineF(x, self.y0, x, self.y1) for x in rel[lo:hi]])
+
     def nearest_event(self, x_rel: float) -> Optional[DetectedEvent]:
         """The detected event closest to x (relative seconds), if within a few pixels."""
         px = self.pixelWidth() or 0.0
@@ -294,7 +317,7 @@ class MethodLayerLaneItem(pg.GraphicsObject):
         t = self._engine.min_toa_s + x_rel
         best: Optional[DetectedEvent] = None
         best_d = tolerance
-        for event_type, times in self._times.items():
+        for event_type, times in list(self._times.items()) + list(self._rejected_times.items()):
             if not len(times):
                 continue
             i = int(np.searchsorted(times, t))
@@ -392,8 +415,10 @@ class GaitEventTimelineDock(QtWidgets.QDockWidget):
     events_changed = QtCore.pyqtSignal()
     # Emitted after activity annotations are (re)loaded
     activities_changed = QtCore.pyqtSignal()
-    # Emitted when method layers are added, removed, renamed, shown / hidden or loaded
+    # Emitted when method layers are added, removed, renamed, shown / hidden, loaded, or detections rejected
     layers_changed = QtCore.pyqtSignal()
+    # Emitted when the suggestion under review changes (payload: (layer, DetectedEvent) or None)
+    suggestion_changed = QtCore.pyqtSignal(object)
 
     def __init__(
         self,
@@ -413,6 +438,8 @@ class GaitEventTimelineDock(QtWidgets.QDockWidget):
         # Automatic detection results (read-only); drawn as lanes inside the foot tracks
         self.layers: List[MethodLayer] = []
         self._lane_items: List[MethodLayerLaneItem] = []
+        # Suggestion under review: (layer, DetectedEvent) or None
+        self.current_suggestion: Optional[Tuple[MethodLayer, DetectedEvent]] = None
         self._activity_items: list = []  # graphics items drawn for the activity bands
         self._activities_source: str = ''
         # Start of the full recording. Saved 'rel_s' values are relative to this, so they do not
@@ -786,8 +813,13 @@ class GaitEventTimelineDock(QtWidgets.QDockWidget):
         if hit is not None:
             short = EVENT_TYPES[hit.event_type][0]
             rel = format_relative_time(hit.toa_s - self.playback_engine.min_toa_s)
-            menu.addAction(f'Accept this {short} ({rel})').triggered.connect(
-                lambda: self.accept_layer_events(layer, events=[hit]))
+            if layer.is_rejected(hit):
+                menu.addAction(f'Restore this rejected {short} ({rel})').triggered.connect(
+                    lambda: self.reject_suggestion(layer, hit, rejected=False))
+            else:
+                menu.addAction(f'Accept this {short} ({rel})').triggered.connect(
+                    lambda: self.accept_layer_events(layer, events=[hit]))
+                menu.addAction(f'Reject this {short}').triggered.connect(lambda: self.reject_suggestion(layer, hit))
             menu.addAction(f'Jump to this {short}').triggered.connect(lambda: self._jump_to(hit.toa_s))
             menu.addSeparator()
         activity = self.current_activity()
@@ -799,6 +831,9 @@ class GaitEventTimelineDock(QtWidgets.QDockWidget):
         lo, hi = self.visible_range()
         menu.addAction('Accept all in visible range').triggered.connect(
             lambda: self.accept_layer_events(layer, start_toa_s=lo, end_toa_s=hi))
+        if layer.rejected:
+            menu.addAction(f'Restore all {len(layer.rejected)} rejected').triggered.connect(
+                lambda: self._restore_all_rejected(layer))
         menu.addSeparator()
         menu.addAction('Hide layer').triggered.connect(lambda: self.set_layer_visible(layer.layer_id, False))
         menu.exec(screen_pos)
@@ -815,6 +850,116 @@ class GaitEventTimelineDock(QtWidgets.QDockWidget):
         if target is not None:
             self.playback_engine.pause()
             self.playback_engine.set_time(target)
+
+    # ------------------------------------------------------ suggestion review
+
+    def _is_annotated(self, det: DetectedEvent, tolerance_s: float = 0.03) -> bool:
+        """A manual event of the same side and type lies within tolerance_s (accepted or annotated by hand)."""
+        return any(ev.side == det.side and ev.event_type == det.event_type and abs(ev.toa_s - det.toa_s) <= tolerance_s
+                   for ev in self._events)
+
+    def pending_suggestions(self, start_toa_s: Optional[float] = None,
+                            end_toa_s: Optional[float] = None) -> List[Tuple[MethodLayer, DetectedEvent]]:
+        """Detections of the visible layers that are neither annotated (accepted) nor rejected, sorted by time."""
+        tol = 0.03  # a manual event of the same side and type this close counts as accepted / annotated
+        manual = {}
+        for ev in self._events:
+            manual.setdefault((ev.side, ev.event_type), []).append(ev.toa_s)
+        manual = {k: np.sort(v) for k, v in manual.items()}
+
+        def annotated(det):
+            t = manual.get((det.side, det.event_type))
+            if t is None or not len(t):
+                return False
+            i = int(np.searchsorted(t, det.toa_s))
+            return any(0 <= k < len(t) and abs(t[k] - det.toa_s) <= tol for k in (i - 1, i))
+
+        out = []
+        for layer in self.layers:
+            if not layer.visible:
+                continue
+            for det in layer.events:
+                if start_toa_s is not None and det.toa_s < start_toa_s:
+                    continue
+                if end_toa_s is not None and det.toa_s > end_toa_s:
+                    continue
+                if not layer.is_rejected(det) and not annotated(det):
+                    out.append((layer, det))
+        return sorted(out, key=lambda x: x[1].toa_s)
+
+    def review_step(self, direction: int):
+        """Move to the next (direction > 0) or previous pending suggestion and put the playhead on it."""
+        cur = self.playback_engine.current_toa_s
+        if self.current_suggestion is not None:
+            cur = self.current_suggestion[1].toa_s
+        eps = 1e-4
+        # Only suggestions the playhead can reach (the timeline may be cropped to the activity annotations)
+        pend = self.pending_suggestions(self.playback_engine.min_toa_s, self.playback_engine.max_toa_s)
+        if direction > 0:
+            target = next((p for p in pend if p[1].toa_s > cur + eps), None)
+        else:
+            target = next((p for p in reversed(pend) if p[1].toa_s < cur - eps), None)
+        self._set_suggestion(target)
+        if target is not None:
+            self.playback_engine.pause()
+            self.playback_engine.set_time(target[1].toa_s)
+
+    def _set_suggestion(self, sugg: Optional[Tuple[MethodLayer, DetectedEvent]], prefix: str = ''):
+        self.current_suggestion = sugg
+        if sugg is None:
+            n = len(self.pending_suggestions())
+            self.selection_banner.setText(prefix + (f'No more suggestions in this direction ({n} pending).' if n
+                                                    else 'No pending suggestions in the visible layers.'))
+        else:
+            layer, det = sugg
+            self.selection_banner.setText(
+                f'{prefix}Suggestion: {SIDES[det.side][1]} {EVENT_TYPES[det.event_type][1]} from {layer.name} '
+                f'@ {format_relative_time(det.toa_s - self.playback_engine.min_toa_s)}   '
+                f'A = accept · X = reject · . / , = next / previous')
+        self.suggestion_changed.emit(sugg)
+
+    def accept_current_suggestion(self):
+        if self.current_suggestion is None:
+            self.review_step(1)
+            return
+        layer, det = self.current_suggestion
+        self.accept_layer_events(layer, events=[det])
+        self._advance_after_review('Accepted. ')
+
+    def reject_current_suggestion(self):
+        if self.current_suggestion is None:
+            self.review_step(1)
+            return
+        layer, det = self.current_suggestion
+        self.reject_suggestion(layer, det)
+        self._advance_after_review('Rejected. ')
+
+    def _advance_after_review(self, prefix: str):
+        cur = self.current_suggestion
+        self.current_suggestion = None
+        if cur is not None:  # continue from the reviewed suggestion's time
+            nxt = next((p for p in self.pending_suggestions(cur[1].toa_s + 1e-4, self.playback_engine.max_toa_s)), None)
+            self._set_suggestion(nxt, prefix)
+            if nxt is not None:
+                self.playback_engine.pause()
+                self.playback_engine.set_time(nxt[1].toa_s)
+
+    def reject_suggestion(self, layer: MethodLayer, det: DetectedEvent, rejected: bool = True):
+        """Mark a layer detection rejected (or restore it); it stays in the layer and is saved with it."""
+        layer.set_rejected(det, rejected)
+        for lane in self._lane_items:
+            if lane.layer is layer:
+                lane.refresh_rejected()
+        self._update_banner(('Rejected' if rejected else 'Restored') + f' a detection of {layer.name}. ')
+        self.layers_changed.emit()
+
+    def _restore_all_rejected(self, layer: MethodLayer):
+        layer.rejected.clear()
+        for lane in self._lane_items:
+            if lane.layer is layer:
+                lane.refresh_rejected()
+        self._update_banner(f'Restored all rejected detections of {layer.name}. ')
+        self.layers_changed.emit()
 
     # ------------------------------------------------------------ activities
 

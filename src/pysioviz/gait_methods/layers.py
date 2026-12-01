@@ -5,8 +5,12 @@ Layers are saved next to the manual events in the gait events HDF5 file:
 
     gait_events                  manual events (event, side, toa_s, rel_s, source)
     method_layers/<layer_id>/    one group per layer, attrs: name, method_key, method_label,
-        events                   params_json, scope, created, versions_json, color, visible
-        stances                  (event, side, toa_s, rel_s) and (side, start_toa_s, end_toa_s)
+        events                   params_json, scope, created, versions_json, color, visible,
+        stances                  rejected_json; datasets (event, side, toa_s, rel_s) and
+                                 (side, start_toa_s, end_toa_s)
+
+Detections the annotator rejected during review stay in the layer (it remains the method's unchanged output) and are
+listed in `rejected_json` as [event, side, toa_s].
 
 Manual events keep their provenance in `source`: 'manual', 'accepted:<layer_id>:<layer name>'
 (taken over unchanged from a layer) or 'corrected:<layer_id>:<layer name>' (taken over, then edited).
@@ -15,7 +19,7 @@ Manual events keep their provenance in `source`: 'manual', 'accepted:<layer_id>:
 from dataclasses import dataclass, field
 import json
 import time
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Tuple
 import uuid
 
 import h5py
@@ -63,10 +67,26 @@ class MethodLayer:
     versions: Dict[str, str] = field(default_factory=dict)
     color: str = LAYER_COLORS[0]
     visible: bool = True
+    # Detections rejected in review: keys (event_type, side, toa_s rounded to REJECT_KEY_DECIMALS)
+    rejected: set = field(default_factory=set)
+
+    def is_rejected(self, ev: DetectedEvent) -> bool:
+        return event_key(ev) in self.rejected
+
+    def set_rejected(self, ev: DetectedEvent, rejected: bool = True):
+        (self.rejected.add if rejected else self.rejected.discard)(event_key(ev))
 
     def count(self, event_type: Optional[str] = None, side: Optional[str] = None) -> int:
         return sum(1 for e in self.events
                    if (event_type is None or e.event_type == event_type) and (side is None or e.side == side))
+
+
+REJECT_KEY_DECIMALS = 4
+
+
+def event_key(ev: DetectedEvent) -> Tuple[str, str, float]:
+    """Identity of a detected event within its layer (rejection bookkeeping)."""
+    return ev.event_type, ev.side, round(float(ev.toa_s), REJECT_KEY_DECIMALS)
 
 
 def _decode(value) -> str:
@@ -92,6 +112,7 @@ def write_layers(hdf5: h5py.File, layers: List[MethodLayer], session_start_toa_s
         grp.attrs['notes_json'] = json.dumps(layer.notes)
         grp.attrs['color'] = layer.color
         grp.attrs['visible'] = bool(layer.visible)
+        grp.attrs['rejected_json'] = json.dumps(sorted([list(k) for k in layer.rejected]))
         grp.attrs['order'] = order
 
         events = sorted(layer.events, key=lambda e: e.toa_s)
@@ -126,6 +147,8 @@ def read_layers(hdf5: h5py.File) -> List[MethodLayer]:
             color=_decode(a.get('color', LAYER_COLORS[0])),
             visible=bool(a.get('visible', True)),
         )
+        layer.rejected = {(str(e), str(s), round(float(t), REJECT_KEY_DECIMALS))
+                          for e, s, t in json.loads(_decode(a.get('rejected_json', '[]')))}
         if 'events' in grp:
             for row in grp['events'][:]:
                 layer.events.append(DetectedEvent(_decode(row['event']), _decode(row['side']), float(row['toa_s'])))

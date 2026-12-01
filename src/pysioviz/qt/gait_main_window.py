@@ -281,6 +281,19 @@ class GaitMainWindow(PysiovizMainWindow):
         gait_menu.addAction(next_act_action)
 
         gait_menu.addSeparator()
+        review_menu = gait_menu.addMenu('Review Suggestions')
+        for text, key, slot in (
+            ('Next Suggestion', '.', lambda: self.timeline_dock.review_step(1)),
+            ('Previous Suggestion', ',', lambda: self.timeline_dock.review_step(-1)),
+            ('Accept Suggestion', 'A', self.timeline_dock.accept_current_suggestion),
+            ('Reject Suggestion', 'X', self.timeline_dock.reject_current_suggestion),
+        ):
+            action = QtGui.QAction(text, self)
+            action.setShortcut(key)
+            action.triggered.connect(slot)
+            review_menu.addAction(action)
+
+        gait_menu.addSeparator()
         pane_action = self.methods_dock.toggleViewAction()
         pane_action.setText('Auto Annotation Pane')
         gait_menu.addAction(pane_action)
