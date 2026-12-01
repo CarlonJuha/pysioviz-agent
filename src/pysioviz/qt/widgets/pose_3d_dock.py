@@ -169,30 +169,71 @@ def bone_rotation(direction: np.ndarray) -> np.ndarray:
 _BODY_SHADER = None
 
 
+_LIGHTING = """
+    float key = abs(dot(n, normalize(vec3(-0.4, 0.5, 1.0))));
+    float rim = pow(1.0 - abs(n.z), 3.0);
+    vec3 rgb = c.rgb * (0.32 + 0.68 * key) + vec3(0.10) * rim;
+"""
+
+# pyqtgraph >= 0.14: GLSL ES style with its own attributes / uniforms (a_position, a_normal, a_color, u_mvp, u_normal)
+_MODERN_VERTEX = """
+    uniform mat4 u_mvp;
+    uniform mat3 u_normal;
+    attribute vec4 a_position;
+    attribute vec3 a_normal;
+    attribute vec4 a_color;
+    varying vec4 v_color;
+    varying vec3 v_normal;
+    void main() {
+        v_normal = normalize(u_normal * a_normal);
+        v_color = a_color;
+        gl_Position = u_mvp * a_position;
+    }
+"""
+_MODERN_FRAGMENT = """
+    #ifdef GL_ES
+    precision mediump float;
+    #endif
+    varying vec4 v_color;
+    varying vec3 v_normal;
+    void main() {
+        vec3 n = normalize(v_normal);
+        vec4 c = v_color;
+""" + _LIGHTING + """
+        gl_FragColor = vec4(rgb, c.a);
+    }
+"""
+# pyqtgraph <= 0.13: fixed-function built-ins
+_LEGACY_VERTEX = """
+    varying vec3 normal;
+    void main() {
+        normal = normalize(gl_NormalMatrix * gl_Normal);
+        gl_FrontColor = gl_Color;
+        gl_BackColor = gl_Color;
+        gl_Position = ftransform();
+    }
+"""
+_LEGACY_FRAGMENT = """
+    varying vec3 normal;
+    void main() {
+        vec3 n = normalize(normal);
+        vec4 c = gl_Color;
+""" + _LIGHTING + """
+        gl_FragColor = vec4(rgb, c.a);
+    }
+"""
+
+
 def body_shader():
+    """Two-sided headlight shader in the GLSL dialect of the installed pyqtgraph (its 'shaded' program shows which)."""
     global _BODY_SHADER
     if _BODY_SHADER is None:
         from pyqtgraph.opengl import shaders
+        reference = ''.join(getattr(sh, 'code', '') for sh in shaders.getShaderProgram('shaded').shaders)
+        modern = 'a_position' in reference
         _BODY_SHADER = shaders.ShaderProgram('pysioviz_body_headlight', [
-            shaders.VertexShader("""
-                varying vec3 normal;
-                void main() {
-                    normal = normalize(gl_NormalMatrix * gl_Normal);
-                    gl_FrontColor = gl_Color;
-                    gl_BackColor = gl_Color;
-                    gl_Position = ftransform();
-                }
-            """),
-            shaders.FragmentShader("""
-                varying vec3 normal;
-                void main() {
-                    float key = abs(dot(normal, normalize(vec3(-0.4, 0.5, 1.0))));
-                    float rim = pow(1.0 - abs(normal.z), 3.0);
-                    vec4 color = gl_Color;
-                    color.rgb = color.rgb * (0.32 + 0.68 * key) + vec3(0.10) * rim;
-                    gl_FragColor = color;
-                }
-            """),
+            shaders.VertexShader(_MODERN_VERTEX if modern else _LEGACY_VERTEX),
+            shaders.FragmentShader(_MODERN_FRAGMENT if modern else _LEGACY_FRAGMENT),
         ])
     return _BODY_SHADER
 
