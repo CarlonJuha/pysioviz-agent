@@ -9,6 +9,7 @@ import numpy as np
 import h5py
 
 from PyQt6 import QtCore, QtGui, QtWidgets
+import pyqtgraph as pg
 import pyqtgraph.opengl as gl
 
 from pysioviz.qt.playback_engine import PlaybackEngine
@@ -93,6 +94,74 @@ def bones_from_segment_names(names) -> list:
     return bones
 
 
+
+# ---- Solid body ---------------------------------------------------------------------------------------------------
+# Left / right / midline colours of the solid body (left warm, right cool).
+SIDE_COLORS = {'Left': (0.98, 0.57, 0.24, 1.0), 'Right': (0.22, 0.74, 0.97, 1.0), None: (0.62, 0.66, 0.74, 1.0)}
+
+# Limb radii (m) at the proximal and distal end, keyed by the CHILD segment of a bone.
+BONE_RADII = {
+    'L5': (0.085, 0.08), 'L3': (0.08, 0.08), 'T12': (0.08, 0.09), 'T8': (0.09, 0.10), 'Neck': (0.045, 0.045),
+    'Head': (0.05, 0.05), 'Right Shoulder': (0.05, 0.05), 'Left Shoulder': (0.05, 0.05),
+    'Right Upper Arm': (0.045, 0.038), 'Left Upper Arm': (0.045, 0.038),
+    'Right Forearm': (0.036, 0.028), 'Left Forearm': (0.036, 0.028),
+    'Right Hand': (0.028, 0.025), 'Left Hand': (0.028, 0.025),
+    'Right Upper Leg': (0.065, 0.065), 'Left Upper Leg': (0.065, 0.065),  # pelvis origin -> hip: the pelvis bar
+    'Right Lower Leg': (0.068, 0.048), 'Left Lower Leg': (0.068, 0.048),  # thigh (hip -> knee)
+    'Right Foot': (0.046, 0.034), 'Left Foot': (0.046, 0.034),  # shank (knee -> ankle)
+}
+DEFAULT_RADII = (0.04, 0.035)
+
+# Foot and toe shapes in the Xsens segment frame (x forward, y left, z up; origin at the ankle / ball of the foot).
+# From the data: the ball of the foot sits ~0.17 m ahead of and ~0.065 m below the ankle.
+FOOT_BOX = dict(x=(-0.075, 0.175), half_width_heel=0.035, half_width_ball=0.048, z_sole=-0.085, z_top_heel=0.02,
+                z_top_ball=-0.035)
+TOE_BOX = dict(x=(0.0, 0.06), half_width_heel=0.048, half_width_ball=0.04, z_sole=-0.02, z_top_heel=0.012,
+               z_top_ball=-0.005)
+
+
+def side_of(name: str):
+    return 'Left' if name.startswith('Left') else ('Right' if name.startswith('Right') else None)
+
+
+def quat_to_matrix(q: np.ndarray) -> np.ndarray:
+    """Rotation matrix of a scalar-first (w, x, y, z) quaternion, as stored by Xsens MVN."""
+    w, x, y, z = q / (np.linalg.norm(q) or 1.0)
+    return np.array([[1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w)],
+                     [2 * (x * y + z * w), 1 - 2 * (x * x + z * z), 2 * (y * z - x * w)],
+                     [2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y)]])
+
+
+def wedge_mesh(x, half_width_heel, half_width_ball, z_sole, z_top_heel, z_top_ball) -> gl.MeshData:
+    """A shoe-like hexahedron: wider and lower towards the front."""
+    x0, x1 = x
+    v = np.array([
+        [x0, -half_width_heel, z_sole], [x0, half_width_heel, z_sole], [x1, half_width_ball, z_sole],
+        [x1, -half_width_ball, z_sole],
+        [x0, -half_width_heel, z_top_heel], [x0, half_width_heel, z_top_heel], [x1, half_width_ball, z_top_ball],
+        [x1, -half_width_ball, z_top_ball]], dtype=np.float32)
+    quads = [(0, 3, 2, 1), (4, 5, 6, 7), (0, 1, 5, 4), (2, 3, 7, 6), (1, 2, 6, 5), (0, 4, 7, 3)]
+    faces = np.array([t for a, b, c, d in quads for t in ((a, b, c), (a, c, d))], dtype=np.int32)
+    return gl.MeshData(vertexes=v, faces=faces)
+
+
+def transform_from(rotation: np.ndarray, origin: np.ndarray, scale_z: float = 1.0) -> pg.Transform3D:
+    m = np.eye(4)
+    m[:3, :3] = rotation
+    m[:3, 2] *= scale_z
+    m[:3, 3] = origin
+    return pg.Transform3D(*m.astype(float).ravel())
+
+
+def bone_rotation(direction: np.ndarray) -> np.ndarray:
+    """Rotation whose z-axis points along `direction` (unit)."""
+    z = direction
+    a = np.array([1.0, 0.0, 0.0]) if abs(z[0]) < 0.9 else np.array([0.0, 1.0, 0.0])
+    x = np.cross(a, z)
+    x /= np.linalg.norm(x)
+    return np.column_stack([x, np.cross(z, x), z])
+
+
 class Pose3DDock(QtWidgets.QDockWidget):
     """Dockable 3D OpenGL skeleton viewport displaying reconstructed human movement."""
 
@@ -115,12 +184,16 @@ class Pose3DDock(QtWidgets.QDockWidget):
         self._pose_toas: np.ndarray = np.empty(0, dtype=np.float64)
         self._pose_positions: Optional[h5py.Dataset] = None
         self._pose_h5_file: Optional[h5py.File] = None
+        self._pose_quats: Optional[h5py.Dataset] = None
         self._bones = list(XSENS_BONES)
+        self._names: list = []
+        self._body_items: list = []  # (kind, i, j, GLMeshItem)
+        self._floor_z: Optional[float] = None
 
         # Camera framing settings: aim at skeleton mid-torso, minimal floor, full height
         self._target_pos = QtGui.QVector3D(0.0, 0.0, 0.85)
         self._target_distance = 1.70
-        self._target_elevation = 6.0
+        self._target_elevation = 12.0
         self._target_azimuth = -60.0
 
         self._build_ui()
@@ -169,6 +242,12 @@ class Pose3DDock(QtWidgets.QDockWidget):
         self.pose_center_checkbox.setChecked(True)
         self.pose_center_checkbox.setStyleSheet('color: #94a3b8; font-size: 10px;')
         ctrls_row.addWidget(self.pose_center_checkbox)
+        self.pose_solid_checkbox = QtWidgets.QCheckBox('Solid body')
+        self.pose_solid_checkbox.setChecked(True)
+        self.pose_solid_checkbox.setToolTip('Limbs and feet as solid shapes (left orange, right blue); off = stick figure')
+        self.pose_solid_checkbox.setStyleSheet('color: #94a3b8; font-size: 10px;')
+        self.pose_solid_checkbox.toggled.connect(lambda _: self._on_time_changed(self.playback_engine.current_toa_s))
+        ctrls_row.addWidget(self.pose_solid_checkbox)
         ctrls_row.addStretch()
 
         self.pose_reset_btn = QtWidgets.QPushButton('↺ Reset View')
@@ -257,6 +336,14 @@ class Pose3DDock(QtWidgets.QDockWidget):
 
                 headings = self._pose_positions.attrs.get('Data headings')
                 self._bones = bones_from_segment_names(headings) if headings is not None else list(XSENS_BONES)
+                self._names = self._segment_names(headings)
+                quat_path = pos_ds_path.rsplit('/', 1)[0] + '/quaternion'
+                self._pose_quats = self._pose_h5_file[quat_path] if quat_path in self._pose_h5_file else None
+                self._build_body()
+                self._floor_z = self._estimate_floor()
+                if self._floor_z is not None:
+                    self.grid.resetTransform()
+                    self.grid.translate(0, 0, self._floor_z)
 
                 # Compute skeleton height and center to frame the skeleton in full height with minimal ground
                 if len(self._pose_positions) > 0:
@@ -265,11 +352,13 @@ class Pose3DDock(QtWidgets.QDockWidget):
                         first_sample = first_sample.reshape(-1, 3)
                     z_min = float(np.nanmin(first_sample[:, 2]))
                     z_max = float(np.nanmax(first_sample[:, 2]))
+                    if self._floor_z is not None:
+                        z_min = min(z_min, self._floor_z)
                     skeleton_height = max(0.8, z_max - z_min)
                     center_z = float((z_min + z_max) / 2.0)
                     self._target_pos = QtGui.QVector3D(0.0, 0.0, center_z)
-                    # Distance of ~1.15 * height frames the skeleton in full vertical height with minimal margins
-                    self._target_distance = float(skeleton_height * 1.15)
+                    # Leaves room for a striding leg and the feet on the floor
+                    self._target_distance = float(skeleton_height * (1.45 if self._body_items else 1.15))
                     self._reset_camera()
 
                 self.pose_status_badge.setText('TRACKING')
@@ -300,6 +389,8 @@ class Pose3DDock(QtWidgets.QDockWidget):
             in_range = self._pose_toas[0] - margin_s <= current_toa_s <= self._pose_toas[-1] + margin_s
             self.skeleton_lines.setVisible(in_range)
             self.joints_scatter.setVisible(in_range)
+            for *_, item in self._body_items:
+                item.setVisible(in_range)
             if not in_range:
                 start_rel = self._pose_toas[0] - self.playback_engine.min_toa_s
                 end_rel = self._pose_toas[-1] - self.playback_engine.min_toa_s
@@ -319,17 +410,107 @@ class Pose3DDock(QtWidgets.QDockWidget):
                 idx = idx - 1
 
             pos = np.asarray(self._pose_positions[idx]).astype(np.float32)
+            quats = np.asarray(self._pose_quats[idx], dtype=np.float64) if self._pose_quats is not None else None
             actual_toa_s = float(self._pose_toas[idx])
-            self._render_pose(pos)
+            self._render_pose(pos, quats)
 
             rel_time_s = actual_toa_s - self.playback_engine.min_toa_s if self.playback_engine.min_toa_s > 0 else 0.0
             time_str = format_relative_time(rel_time_s)
             self.footer_label.setText(f'{time_str} | Sample #{idx} | ToA: {actual_toa_s:.4f}s')
 
-    def _render_pose(self, positions_3d: np.ndarray):
+    @staticmethod
+    def _segment_names(headings) -> list:
+        if headings is None:
+            return []
+        if isinstance(headings, bytes):
+            headings = headings.decode()
+        if isinstance(headings, str):
+            try:
+                headings = ast.literal_eval(headings)
+            except (ValueError, SyntaxError):
+                headings = [h.strip(" '\"") for h in headings.strip('[]').split(',')]
+        return [h.decode() if isinstance(h, bytes) else str(h) for h in headings]
+
+    def _build_body(self):
+        """Solid limbs (tapered cylinders), joint spheres and, with segment orientations, shoe-shaped feet."""
+        for *_, item in self._body_items:
+            self.pose_view.removeItem(item)
+        self._body_items = []
+        if not self._names:
+            return
+        solid_feet = self._pose_quats is not None
+
+        def add(kind, i, j, mesh, color):
+            item = gl.GLMeshItem(meshdata=mesh, color=color, shader='shaded', smooth=True, drawEdges=False,
+                                 glOptions='opaque')
+            self.pose_view.addItem(item)
+            self._body_items.append((kind, i, j, item))
+
+        for i_parent, i_child in self._bones:
+            child = self._names[i_child]
+            if solid_feet and child.endswith(' Toe'):
+                continue  # the toe is drawn as part of the foot
+            r0, r1 = BONE_RADII.get(child, DEFAULT_RADII)
+            add('bone', i_parent, i_child, gl.MeshData.cylinder(rows=1, cols=20, radius=[r0, r1], length=1.0),
+                SIDE_COLORS[side_of(child)])
+        for i, name in enumerate(self._names):
+            side = side_of(name)
+            if solid_feet and name.endswith(' Foot'):
+                add('foot', i, i, wedge_mesh(**FOOT_BOX), SIDE_COLORS[side])
+                continue
+            if solid_feet and name.endswith(' Toe'):
+                add('toe', i, i, wedge_mesh(**TOE_BOX), SIDE_COLORS[side])
+                continue
+            if name == 'Head':
+                add('joint', i, i, gl.MeshData.sphere(rows=12, cols=16, radius=0.10), SIDE_COLORS[None])
+                continue
+            radii = [BONE_RADII.get(self._names[c], DEFAULT_RADII)[0] for p, c in self._bones if p == i]
+            radii.append(BONE_RADII.get(name, DEFAULT_RADII)[1])
+            add('joint', i, i, gl.MeshData.sphere(rows=10, cols=14, radius=max(radii)), SIDE_COLORS[side])
+
+    def _estimate_floor(self) -> Optional[float]:
+        """Height of the lowest sole points over the recording, so the floor grid sits under the feet."""
+        try:
+            n_seg = len(self._names) or 23
+            step = max(1, len(self._pose_positions) // 400)
+            pos = np.asarray(self._pose_positions[::step], dtype=np.float64).reshape(-1, n_seg, 3)
+            feet = [i for i, nm in enumerate(self._names) if nm.endswith(' Foot') or nm.endswith(' Toe')]
+            if not feet:
+                return float(np.nanpercentile(pos[..., 2], 1))
+            if self._pose_quats is None:
+                return float(np.nanpercentile(pos[:, feet, 2], 1)) - 0.02
+            quats = np.asarray(self._pose_quats[::step], dtype=np.float64).reshape(-1, n_seg, 4)
+            soles = []
+            for i in feet:
+                box = FOOT_BOX if self._names[i].endswith(' Foot') else TOE_BOX
+                corners = np.array([[x, 0.0, box['z_sole']] for x in box['x']])
+                for k in range(len(pos)):
+                    soles.append((quat_to_matrix(quats[k, i]) @ corners.T)[2].min() + pos[k, i, 2])
+            return float(np.nanpercentile(soles, 1))
+        except Exception as e:
+            print(f'3D pose: could not estimate the floor height ({e})', flush=True)
+            return None
+
+    def _render_body(self, pts: np.ndarray, quats: Optional[np.ndarray]):
+        for kind, i, j, item in self._body_items:
+            if kind == 'bone':
+                d = pts[j] - pts[i]
+                length = float(np.linalg.norm(d))
+                if length < 1e-6:
+                    item.setVisible(False)
+                    continue
+                item.setTransform(transform_from(bone_rotation(d / length), pts[i], length))
+            elif kind in ('foot', 'toe'):
+                item.setTransform(transform_from(quat_to_matrix(quats[i]), pts[i]))
+            else:
+                item.setTransform(transform_from(np.eye(3), pts[i]))
+
+    def _render_pose(self, positions_3d: np.ndarray, quats: Optional[np.ndarray] = None):
         """Update 3D OpenGL joints and bone segments."""
         if positions_3d.ndim == 1:
             positions_3d = positions_3d.reshape(-1, 3)
+        if quats is not None and quats.ndim == 1:
+            quats = quats.reshape(-1, 4)
 
         num_joints = positions_3d.shape[0]
         if num_joints == 0:
@@ -340,6 +521,16 @@ class Pose3DDock(QtWidgets.QDockWidget):
             root_xy = pts[0, :2].copy()
             pts[:, 0] -= root_xy[0]
             pts[:, 1] -= root_xy[1]
+
+        solid = bool(self._body_items) and self.pose_solid_checkbox.isChecked() and (
+            quats is not None or not any(k in ('foot', 'toe') for k, *_ in self._body_items))
+        for *_, item in self._body_items:
+            item.setVisible(solid)
+        self.skeleton_lines.setVisible(not solid)
+        self.joints_scatter.setVisible(not solid)
+        if solid:
+            self._render_body(pts, quats)
+            return
 
         self.joints_scatter.setData(pos=pts)
 
