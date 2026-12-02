@@ -33,7 +33,9 @@ SOURCE_MANUAL = 'manual'
 SOURCE_ACCEPTED = 'accepted'
 SOURCE_CORRECTED = 'corrected'
 
-LAYER_COLORS = ('#38bdf8', '#a78bfa', '#fbbf24', '#2dd4bf', '#f472b6', '#a3e635', '#fb923c', '#94a3b8')
+# Sky blue (#38bdf8) is the playhead / current-time colour, so suggestion layers never use it.
+CURSOR_COLOR = '#38bdf8'
+LAYER_COLORS = ('#a78bfa', '#fbbf24', '#f472b6', '#2dd4bf', '#fb923c', '#a3e635', '#94a3b8')
 
 
 def source_kind(source: str) -> str:
@@ -147,6 +149,9 @@ def read_layers(hdf5: h5py.File) -> List[MethodLayer]:
             color=_decode(a.get('color', LAYER_COLORS[0])),
             visible=bool(a.get('visible', True)),
         )
+        if layer.color.lower() == CURSOR_COLOR:  # saved before the cursor colour was reserved
+            used = {lay.color for lay in layers}
+            layer.color = next((c for c in LAYER_COLORS if c not in used), LAYER_COLORS[len(layers) % len(LAYER_COLORS)])
         layer.rejected = {(str(e), str(s), round(float(t), REJECT_KEY_DECIMALS))
                           for e, s, t in json.loads(_decode(a.get('rejected_json', '[]')))}
         if 'events' in grp:
