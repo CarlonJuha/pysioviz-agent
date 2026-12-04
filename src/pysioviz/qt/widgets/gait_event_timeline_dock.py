@@ -19,7 +19,7 @@ Interaction:
 """
 
 import csv
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import os
 import time
 from typing import Dict, List, Optional, Tuple
@@ -41,6 +41,14 @@ from pysioviz.gait_methods.layers import (
     read_layers,
     source_kind,
     write_layers,
+)
+from pysioviz.gait_methods.review_stats import (
+    AnnotatedEvent,
+    ReviewAction,
+    layer_id_of,
+    origin_key,
+    read_review_log,
+    write_review_log,
 )
 from pysioviz.qt.playback_engine import PlaybackEngine
 from pysioviz.qt.time_axis_item import RelativeTimeAxisItem
@@ -224,6 +232,8 @@ class GaitEvent:
     marker: Optional[GaitEventMarkerItem] = None
     # 'manual', or 'accepted:<layer id>:<layer name>' / 'corrected:...' when taken over from a method layer
     source: str = SOURCE_MANUAL
+    # The layer detection it was accepted from: (event_type, side, toa_s); None for hand-made events
+    origin: Optional[Tuple[str, str, float]] = None
 
 
 class MethodLayerLaneItem(pg.GraphicsObject):
@@ -440,6 +450,9 @@ class GaitEventTimelineDock(QtWidgets.QDockWidget):
         self._lane_items: List[MethodLayerLaneItem] = []
         # Suggestion under review: (layer, DetectedEvent) or None
         self.current_suggestion: Optional[Tuple[MethodLayer, DetectedEvent]] = None
+        # Timestamped review actions (accept, reject, move, delete, ...), saved with the events
+        self.review_log: List[ReviewAction] = []
+        self._move_start: Dict[int, float] = {}  # id(marker) -> event time when a drag started
         self._activity_items: list = []  # graphics items drawn for the activity bands
         self._activities_source: str = ''
         # Start of the full recording. Saved 'rel_s' values are relative to this, so they do not
@@ -675,27 +688,61 @@ class GaitEventTimelineDock(QtWidgets.QDockWidget):
     def add_event_at_scrubber(self, side: str, event_type: str):
         """Add a gait event at the current playback position and select it."""
         ev = self.add_event(event_type, side, self.playback_engine.current_toa_s)
+        self._log('add', ev, new=ev)
         if ev.marker is not None:
             self._on_marker_selected(ev.marker)
 
-    def add_event(self, event_type: str, side: str, toa_s: float, source: str = SOURCE_MANUAL) -> GaitEvent:
+    def add_event(self, event_type: str, side: str, toa_s: float, source: str = SOURCE_MANUAL,
+                  origin: Optional[Tuple[str, str, float]] = None) -> GaitEvent:
         marker = GaitEventMarkerItem(event_type, side, self._to_rel(toa_s), source)
         marker.setBounds([0.0, max(0.0, self.playback_engine.duration_s)])
         marker.sigSelected.connect(self._on_marker_selected)
         marker.sigDragged.connect(self._on_marker_dragged)
-        marker.sigPositionChangeFinished.connect(self._on_marker_moved)
+        marker.sigPositionChangeFinished.connect(self._on_marker_move_finished)
         marker.sigContextMenu.connect(self._on_marker_context_menu)
         self.plot_widget.addItem(marker)
-        ev = GaitEvent(event_type=event_type, side=side, toa_s=float(toa_s), marker=marker, source=source)
+        ev = GaitEvent(event_type=event_type, side=side, toa_s=float(toa_s), marker=marker, source=source,
+                       origin=origin)
         self._events.append(ev)
         self.events_changed.emit()
         return ev
+
+    # ------------------------------------------------------------ review log
+
+    def _log(self, action: str, before, new=None, layer: Optional[MethodLayer] = None):
+        """Record a review action. before / new: GaitEvent or DetectedEvent (or None)."""
+        lid = layer.layer_id if layer is not None else (layer_id_of(getattr(before, 'source', '')) or '')
+        if layer is None and lid:
+            layer = self.layer_by_id(lid)
+        name = layer.name if layer is not None else ''
+        if not name and lid:  # layer deleted: keep the name from the source tag
+            name = getattr(before, 'source', '').split(':', 2)[-1]
+        self.review_log.append(ReviewAction(
+            action=action, event=before.event_type, side=before.side, toa_s=float(before.toa_s),
+            layer_id=lid, layer_name=name,
+            new_event=new.event_type if new is not None else '', new_side=new.side if new is not None else '',
+            new_toa_s=float(new.toa_s) if new is not None else float('nan')))
+
+    def annotated_events(self) -> List[AnnotatedEvent]:
+        """Manual-track events with their provenance, for review statistics."""
+        return [AnnotatedEvent(ev.event_type, ev.side, ev.toa_s, ev.source, ev.origin) for ev in self._events]
+
+    def _taken_origins(self) -> set:
+        """Detections already taken into the manual track, as origin keys (also when edited afterwards)."""
+        out = set()
+        for ev in self._events:
+            lid = layer_id_of(ev.source)
+            if lid is not None and ev.origin is not None:
+                out.add(origin_key(lid, ev.origin))
+        return out
 
     def clear_events(self):
         for ev in self._events:
             if ev.marker is not None:
                 self.plot_widget.removeItem(ev.marker)
         self._events.clear()
+        self.review_log = []
+        self._move_start.clear()
         self._deselect()
         self.events_changed.emit()
 
@@ -780,6 +827,8 @@ class GaitEventTimelineDock(QtWidgets.QDockWidget):
         Returns (accepted, skipped)."""
         candidates = events if events is not None else layer.events
         source = accepted_source(layer)
+        action = 'accept' if events is not None and len(events) == 1 else 'accept_bulk'
+        taken = self._taken_origins()
         accepted = skipped = 0
         for det in candidates:
             if start_toa_s is not None and det.toa_s < start_toa_s:
@@ -788,11 +837,16 @@ class GaitEventTimelineDock(QtWidgets.QDockWidget):
                 continue
             if sides is not None and det.side not in sides:
                 continue
-            if any(ev.side == det.side and ev.event_type == det.event_type
-                   and abs(ev.toa_s - det.toa_s) <= duplicate_tolerance_s for ev in self._events):
+            if origin_key(layer.layer_id, (det.event_type, det.side, det.toa_s)) in taken or any(
+                    ev.side == det.side and ev.event_type == det.event_type
+                    and abs(ev.toa_s - det.toa_s) <= duplicate_tolerance_s for ev in self._events):
                 skipped += 1
                 continue
-            self.add_event(det.event_type, det.side, det.toa_s, source=source)
+            if layer.is_rejected(det):  # accepting a rejected detection overrides the rejection
+                layer.set_rejected(det, False)
+            ev = self.add_event(det.event_type, det.side, det.toa_s, source=source,
+                                origin=(det.event_type, det.side, float(det.toa_s)))
+            self._log(action, det, new=ev, layer=layer)
             accepted += 1
         self._update_banner(f'Accepted {accepted} events from {layer.name}'
                             + (f' ({skipped} already annotated)' if skipped else '') + '. ')
@@ -866,6 +920,7 @@ class GaitEventTimelineDock(QtWidgets.QDockWidget):
         for ev in self._events:
             manual.setdefault((ev.side, ev.event_type), []).append(ev.toa_s)
         manual = {k: np.sort(v) for k, v in manual.items()}
+        taken = self._taken_origins()  # accepted detections stay reviewed after their event is moved
 
         def annotated(det):
             t = manual.get((det.side, det.event_type))
@@ -883,7 +938,8 @@ class GaitEventTimelineDock(QtWidgets.QDockWidget):
                     continue
                 if end_toa_s is not None and det.toa_s > end_toa_s:
                     continue
-                if not layer.is_rejected(det) and not annotated(det):
+                if (not layer.is_rejected(det) and not annotated(det)
+                        and origin_key(layer.layer_id, (det.event_type, det.side, det.toa_s)) not in taken):
                     out.append((layer, det))
         return sorted(out, key=lambda x: x[1].toa_s)
 
@@ -946,6 +1002,8 @@ class GaitEventTimelineDock(QtWidgets.QDockWidget):
 
     def reject_suggestion(self, layer: MethodLayer, det: DetectedEvent, rejected: bool = True):
         """Mark a layer detection rejected (or restore it); it stays in the layer and is saved with it."""
+        if layer.is_rejected(det) != rejected:
+            self._log('reject' if rejected else 'restore', det, layer=layer)
         layer.set_rejected(det, rejected)
         for lane in self._lane_items:
             if lane.layer is layer:
@@ -954,6 +1012,9 @@ class GaitEventTimelineDock(QtWidgets.QDockWidget):
         self.layers_changed.emit()
 
     def _restore_all_rejected(self, layer: MethodLayer):
+        for det in layer.events:
+            if layer.is_rejected(det):
+                self._log('restore', det, layer=layer)
         layer.rejected.clear()
         for lane in self._lane_items:
             if lane.layer is layer:
@@ -1155,10 +1216,19 @@ class GaitEventTimelineDock(QtWidgets.QDockWidget):
         if ev is not None:
             new_toa = self.playback_engine.min_toa_s + marker.rel_s
             if abs(new_toa - ev.toa_s) > 1e-6:
+                self._move_start.setdefault(id(marker), ev.toa_s)
                 ev.toa_s = new_toa
                 self._mark_corrected(ev)
                 self.events_changed.emit()
         self._update_banner()
+
+    def _on_marker_move_finished(self, marker: GaitEventMarkerItem):
+        """End of a drag: one 'move' log entry from where the drag started."""
+        self._on_marker_moved(marker)
+        start = self._move_start.pop(id(marker), None)
+        ev = self._event_for(marker)
+        if ev is not None and start is not None and abs(ev.toa_s - start) > 1e-6:
+            self._log('move', replace(ev, toa_s=start), new=ev)
 
     def _on_marker_context_menu(self, marker: GaitEventMarkerItem, screen_pos: QtCore.QPoint):
         """Right-click menu on an event: move it to the other foot's track, change its type, or delete it."""
@@ -1178,21 +1248,25 @@ class GaitEventTimelineDock(QtWidgets.QDockWidget):
 
     def _set_event_side(self, marker: GaitEventMarkerItem, side: str):
         ev = self._event_for(marker)
-        if ev is None or side not in SIDES:
+        if ev is None or side not in SIDES or side == ev.side:
             return
+        before = replace(ev)
         ev.side = side
         marker.set_side(side)
         self._mark_corrected(ev)
+        self._log('change_side', before, new=ev)
         self.events_changed.emit()
         self._on_marker_selected(marker)
 
     def _set_event_type(self, marker: GaitEventMarkerItem, event_type: str):
         ev = self._event_for(marker)
-        if ev is None or event_type not in EVENT_TYPES:
+        if ev is None or event_type not in EVENT_TYPES or event_type == ev.event_type:
             return
+        before = replace(ev)
         ev.event_type = event_type
         marker.set_event_type(event_type)
         self._mark_corrected(ev)
+        self._log('change_type', before, new=ev)
         self.events_changed.emit()
         self._on_marker_selected(marker)
 
@@ -1200,12 +1274,25 @@ class GaitEventTimelineDock(QtWidgets.QDockWidget):
         if self._selected is None:
             return
         marker = self._selected
+        ev = self._event_for(marker)
         self.plot_widget.removeItem(marker)
-        self._events = [ev for ev in self._events if ev.marker is not marker]
+        self._events = [e for e in self._events if e.marker is not marker]
+        prefix = 'Gait event deleted. '
+        if ev is not None:
+            self._log('delete', ev)
+            # A deleted suggestion counts as rejected, so it does not come back for review
+            layer = self.layer_by_id(layer_id_of(ev.source) or '')
+            if layer is not None and ev.origin is not None:
+                layer.set_rejected(DetectedEvent(*ev.origin), True)
+                for lane in self._lane_items:
+                    if lane.layer is layer:
+                        lane.refresh_rejected()
+                self.layers_changed.emit()
+                prefix = f'Gait event deleted; its suggestion from {layer.name} is now marked rejected. '
         self.events_changed.emit()
         self._selected = None
         self.btn_delete.setEnabled(False)
-        self._update_banner('Gait event deleted. ')
+        self._update_banner(prefix)
 
     def _update_banner(self, prefix: str = ''):
         counts = ' | '.join(
@@ -1329,6 +1416,9 @@ class GaitEventTimelineDock(QtWidgets.QDockWidget):
                 ('toa_s', np.float64),
                 ('rel_s', np.float64),
                 ('source', h5py.string_dtype('utf-8')),
+                ('origin_event', 'S16'),
+                ('origin_side', 'S8'),
+                ('origin_toa_s', np.float64),
             ]
         )
         arr = np.zeros(len(events), dtype=dtype)
@@ -1340,6 +1430,12 @@ class GaitEventTimelineDock(QtWidgets.QDockWidget):
             arr[i]['toa_s'] = ev.toa_s
             arr[i]['rel_s'] = ev.toa_s - t0
             arr[i]['source'] = ev.source
+            if ev.origin is not None:
+                arr[i]['origin_event'] = ev.origin[0].encode('utf-8')
+                arr[i]['origin_side'] = ev.origin[1].encode('utf-8')
+                arr[i]['origin_toa_s'] = ev.origin[2]
+            else:
+                arr[i]['origin_toa_s'] = np.nan
 
         tmp_path = f'{file_path}.tmp'
         with h5py.File(tmp_path, 'w') as hdf5:
@@ -1348,7 +1444,10 @@ class GaitEventTimelineDock(QtWidgets.QDockWidget):
             ds.attrs['session_start_toa_s'] = t0
             ds.attrs['saved_timestamp'] = time.strftime('%Y-%m-%d %H:%M:%S')
             ds.attrs['source_values'] = 'manual | accepted:<layer id>:<layer name> | corrected:<layer id>:<layer name>'
+            ds.attrs['origin_values'] = ('origin_*: the layer detection an accepted / corrected event was taken '
+                                         'from (empty / NaN for hand-made events)')
             write_layers(hdf5, self.layers, t0)
+            write_review_log(hdf5, self.review_log)
         os.replace(tmp_path, file_path)
 
         self.events_file_path = file_path
@@ -1383,23 +1482,30 @@ class GaitEventTimelineDock(QtWidgets.QDockWidget):
                 raise KeyError("No 'gait_events' dataset found")
             data = hdf5['gait_events'][:]
             layers = read_layers(hdf5)
+            review_log = read_review_log(hdf5)
+
+        def dec(v) -> str:
+            return v.decode('utf-8') if isinstance(v, bytes) else str(v)
 
         self.clear_events()
-        has_source = 'source' in (data.dtype.names or ())
+        names = data.dtype.names or ()
+        has_source = 'source' in names
+        has_origin = 'origin_toa_s' in names
         skipped = 0
         for row in data:
-            event_type = row['event'].decode('utf-8') if isinstance(row['event'], bytes) else str(row['event'])
-            side = row['side'].decode('utf-8') if isinstance(row['side'], bytes) else str(row['side'])
-            event_type = LEGACY_EVENT_NAMES.get(event_type, event_type)
+            event_type = LEGACY_EVENT_NAMES.get(dec(row['event']), dec(row['event']))
+            side = dec(row['side'])
             if event_type not in EVENT_TYPES or side not in SIDES:
                 skipped += 1
                 continue
-            source = SOURCE_MANUAL
-            if has_source:
-                raw = row['source']
-                source = (raw.decode('utf-8') if isinstance(raw, bytes) else str(raw)) or SOURCE_MANUAL
-            self.add_event(event_type, side, float(row['toa_s']), source=source)
+            source = (dec(row['source']) or SOURCE_MANUAL) if has_source else SOURCE_MANUAL
+            origin = None
+            if has_origin and np.isfinite(row['origin_toa_s']):
+                origin = (dec(row['origin_event']), dec(row['origin_side']), float(row['origin_toa_s']))
+            self.add_event(event_type, side, float(row['toa_s']), source=source, origin=origin)
         self.layers = layers
+        self.review_log = review_log
+        self._backfill_origins()
         self._redraw_layers()
         self.layers_changed.emit()
         self._update_banner()
@@ -1407,6 +1513,38 @@ class GaitEventTimelineDock(QtWidgets.QDockWidget):
         self.events_file_path = file_path
         self.unsaved_changes = False
         return len(data) - skipped, skipped
+
+    # Files saved before origins were stored: a corrected event is linked to the nearest unclaimed detection of
+    # its layer (same foot and type) within this distance
+    BACKFILL_MAX_SHIFT_S = 0.5
+
+    def _backfill_origins(self) -> int:
+        """Link accepted / corrected events without a stored origin to their layer detection (best effort).
+        Returns how many events stay unlinked."""
+        claimed = self._taken_origins()
+        unlinked = 0
+        # Accepted (unchanged) events first: they sit exactly on their detection
+        todo = sorted((ev for ev in self._events if ev.origin is None and layer_id_of(ev.source)),
+                      key=lambda ev: source_kind(ev.source) != SOURCE_ACCEPTED)
+        for ev in todo:
+            layer = self.layer_by_id(layer_id_of(ev.source))
+            if layer is None:
+                unlinked += 1
+                continue
+            max_d = 1e-3 if source_kind(ev.source) == SOURCE_ACCEPTED else self.BACKFILL_MAX_SHIFT_S
+            best, best_d = None, max_d
+            for det in layer.events:
+                if det.side != ev.side or det.event_type != ev.event_type:
+                    continue
+                d = abs(det.toa_s - ev.toa_s)
+                if d <= best_d and origin_key(layer.layer_id, (det.event_type, det.side, det.toa_s)) not in claimed:
+                    best, best_d = det, d
+            if best is None:
+                unlinked += 1
+                continue
+            ev.origin = (best.event_type, best.side, float(best.toa_s))
+            claimed.add(origin_key(layer.layer_id, ev.origin))
+        return unlinked
 
     def _on_load_hdf5(self):
         """Load gait events from an HDF5 file written by _on_save_hdf5 (replaces current events)."""

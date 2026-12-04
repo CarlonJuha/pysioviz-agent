@@ -28,6 +28,13 @@ from pysioviz.gait_methods.layers import (
     MethodLayer,
     source_kind,
 )
+from pysioviz.gait_methods.review_stats import (
+    MATCH_TOLERANCE_S,
+    SUMMARY_COLUMNS,
+    suggestion_outcomes,
+    summarize,
+    write_review_csvs,
+)
 from pysioviz.qt.playback_engine import PlaybackEngine
 from pysioviz.qt.widgets.gait_event_timeline_dock import GaitEventTimelineDock
 from pysioviz.utils.time_utils import format_relative_time
@@ -362,6 +369,11 @@ class GaitMethodsDock(QtWidgets.QDockWidget):
         self.btn_compare.setToolTip('Accuracy of the method layers against the manual annotations')
         self.btn_compare.clicked.connect(self.open_compare_dialog)
         row.addWidget(self.btn_compare)
+        self.btn_review_stats = QtWidgets.QPushButton('Review stats…')
+        self.btn_review_stats.setToolTip('How many suggestions were accepted, corrected or rejected (correction rate) '
+                                         'and how far corrections moved them')
+        self.btn_review_stats.clicked.connect(self.open_review_stats_dialog)
+        row.addWidget(self.btn_review_stats)
         self.btn_delete_layer = QtWidgets.QPushButton('Delete')
         self.btn_delete_layer.clicked.connect(self._on_delete_layer)
         row.addWidget(self.btn_delete_layer)
@@ -685,6 +697,7 @@ class GaitMethodsDock(QtWidgets.QDockWidget):
         self.btn_accept.setEnabled(has)
         self.btn_delete_layer.setEnabled(has)
         self.btn_compare.setEnabled(bool(self.timeline.layers))
+        self.btn_review_stats.setEnabled(bool(self.timeline.layers))
         if layer is None:
             self.layer_info.setText('')
             return
@@ -749,6 +762,113 @@ class GaitMethodsDock(QtWidgets.QDockWidget):
             return
         dialog = CompareDialog(self.timeline, self)
         dialog.exec()
+
+    def open_review_stats_dialog(self):
+        if not self.timeline.layers:
+            QtWidgets.QMessageBox.information(self, 'Review statistics', 'Run a detection method first.')
+            return
+        ReviewStatsDialog(self.timeline, self).exec()
+
+
+class ReviewStatsDialog(QtWidgets.QDialog):
+    """What happened to each layer's suggestions: accepted, corrected, rejected; correction rate and shifts."""
+
+    _FIRST_NUMERIC_COLUMN = 2
+
+    def __init__(self, timeline: GaitEventTimelineDock, parent: Optional[QtWidgets.QWidget] = None):
+        super().__init__(parent)
+        self.setWindowTitle('Suggestion Review Statistics')
+        self.resize(1100, 480)
+        self.setStyleSheet(_STYLE)
+        self.timeline = timeline
+        layout = QtWidgets.QVBoxLayout(self)
+
+        self.summary = QtWidgets.QLabel()
+        self.summary.setWordWrap(True)
+        self.summary.setStyleSheet('color: #94a3b8;')
+        layout.addWidget(self.summary)
+
+        self.table = QtWidgets.QTableWidget(0, len(SUMMARY_COLUMNS))
+        self.table.setHorizontalHeaderLabels(SUMMARY_COLUMNS)
+        self.table.verticalHeader().setVisible(False)
+        self.table.setEditTriggers(QtWidgets.QAbstractItemView.EditTrigger.NoEditTriggers)
+        layout.addWidget(self.table, stretch=1)
+
+        note = QtWidgets.QLabel(
+            'Reviewed = accepted + corrected + rejected. Correction rate = (corrected + rejected) / reviewed. '
+            'Corrected = taken over and then moved, put on the other foot or changed to the other event type; '
+            'deleting an accepted event counts as rejecting it. Shift = corrected − suggested time (positive: the '
+            'method was early). Matched manual = not reviewed, but a hand-made event of the same foot and type is '
+            f'within {MATCH_TOLERANCE_S * 1000:.0f} ms. Missed = hand-made events within the span of the layer\'s '
+            'detections with no suggestion nearby.')
+        note.setWordWrap(True)
+        note.setStyleSheet('color: #64748b; font-size: 10px;')
+        layout.addWidget(note)
+
+        buttons = QtWidgets.QHBoxLayout()
+        buttons.addStretch()
+        btn_refresh = QtWidgets.QPushButton('Refresh')
+        btn_refresh.clicked.connect(self._recompute)
+        buttons.addWidget(btn_refresh)
+        btn_csv = QtWidgets.QPushButton('Export CSV…')
+        btn_csv.setToolTip('Writes the summary, one row per suggestion (_suggestions.csv) and the review log (_log.csv)')
+        btn_csv.clicked.connect(self._export_csv)
+        buttons.addWidget(btn_csv)
+        btn_close = QtWidgets.QPushButton('Close')
+        btn_close.clicked.connect(self.accept)
+        buttons.addWidget(btn_close)
+        layout.addLayout(buttons)
+        self._recompute()
+
+    def _recompute(self):
+        events = self.timeline.annotated_events()
+        layers = self.timeline.layers
+        self._summary = summarize(layers, events, (TERMINAL_CONTACT, INITIAL_CONTACT))
+        self._outcomes = suggestion_outcomes(layers, events)
+        log = self.timeline.review_log
+        unlinked = sum(1 for e in events if source_kind(e.source) != SOURCE_MANUAL and e.origin is None)
+        text = f'{len(layers)} layers · {len(log)} logged review actions'
+        if log:
+            text += f' ({log[0].wall_time.replace("T", " ")} – {log[-1].wall_time.replace("T", " ")})'
+        if unlinked:
+            text += (f' · {unlinked} accepted events could not be linked to their suggestion (saved before review '
+                     'tracking, or their layer was deleted) and are not counted')
+        self.summary.setText(text)
+
+        rows = self._summary
+        self.table.setRowCount(len(rows))
+        block_colors = (QtGui.QColor('#12131c'), QtGui.QColor('#191c29'))
+        block, last = 1, None
+        for r, s in enumerate(rows):
+            if s.layer_name != last:
+                block, last = (block + 1) % 2, s.layer_name
+            values = s.row()
+            if s.event_type != 'all':
+                values[1] = {TERMINAL_CONTACT: 'TC', INITIAL_CONTACT: 'IC'}.get(s.event_type, s.event_type)
+            for c, v in enumerate(values):
+                item = QtWidgets.QTableWidgetItem(str(v))
+                if c >= self._FIRST_NUMERIC_COLUMN:
+                    item.setTextAlignment(QtCore.Qt.AlignmentFlag.AlignRight | QtCore.Qt.AlignmentFlag.AlignVCenter)
+                item.setBackground(block_colors[block])
+                if s.event_type == 'all':
+                    font = item.font()
+                    font.setBold(True)
+                    item.setFont(font)
+                self.table.setItem(r, c, item)
+        self.table.resizeColumnsToContents()
+
+    def _export_csv(self):
+        path, _ = QtWidgets.QFileDialog.getSaveFileName(self, 'Export Review Statistics', 'gait_review_stats.csv',
+                                                        'CSV Files (*.csv)')
+        if not path:
+            return
+        self._recompute()
+        note = f'session events file={self.timeline.events_file_path}; exported {time.strftime("%Y-%m-%d %H:%M:%S")}'
+        try:
+            paths = write_review_csvs(path, self._summary, self._outcomes, self.timeline.review_log, header_note=note)
+            QtWidgets.QMessageBox.information(self, 'Exported', 'Wrote\n' + '\n'.join(paths))
+        except Exception as e:
+            QtWidgets.QMessageBox.critical(self, 'Export Error', str(e))
 
 
 class CompareDialog(QtWidgets.QDialog):
