@@ -1,0 +1,273 @@
+"""
+Evaluate the TVS TCN gait event model on AidWear against pressure-insole contacts.
+
+Per annotated trial:
+- Reference: initial / terminal contact from the insole total force (threshold crossings), on the Xsens host clock
+  through the insole sync (scripts/aidwear_insole_sync.py, run first).
+- Detection: the TVS TCN package (pysioviz.gait_methods.tvs_tcn_core) on the whole session of raw Xsens foot
+  tracker IMU, timed with the de-jittered Xsens clock (xsens_clean_time), as the package README requires.
+- Scoring: per activity label, inside the annotated activity intervals, restricted to stretches where the insole
+  data has no gaps (so lost insole packets do not count as false detections). One-to-one matching per foot and
+  event type within the tolerance (pysioviz.gait_methods.compare).
+
+Writes <out>/events/<trial>_{reference,tvs}.csv, <out>/aidwear_tvs_by_activity.csv (pooled) and
+<out>/aidwear_tvs_by_trial.csv.
+
+Usage:
+    python scripts/aidwear_tvs_eval.py <AidWear root> <out dir> [--tolerance-ms 250]
+"""
+
+import argparse
+import csv
+import json
+import os
+from pathlib import Path
+import sys
+import types
+
+import h5py
+import numpy as np
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+# gait_methods without importing the Qt application package
+_pkg = types.ModuleType('pysioviz')
+_pkg.__path__ = [str(HERE.parent / 'src' / 'pysioviz')]
+sys.modules.setdefault('pysioviz', _pkg)
+
+from aidwear_insole_sync import insole_to_xsens, load_xsens_foot, valid_rows  # noqa: E402
+from pysioviz.gait_methods.base import merge_ranges  # noqa: E402
+from pysioviz.gait_methods.compare import compare_events  # noqa: E402
+
+IC, TC = 'initial_contact', 'terminal_contact'
+SIDES = ('left', 'right')
+
+# AidWear activity labels grouped by how well Mobilise-D TVS covers them
+TVS_MATCH = {
+    'Stair Ascent': 'TVS', 'Stair Descent': 'TVS', 'Slope Ascent': 'TVS', 'Slope Descent': 'TVS',
+    'Cross Country': 'TVS',
+    'Wobbly Steps': 'partly',
+    'Hurdles': 'not in TVS', 'Step Over': 'not in TVS', 'High-step': 'not in TVS', 'Balance Beam': 'not in TVS',
+    'Bench': 'not in TVS', 'Ladder': 'not in TVS',
+}
+
+# Insole contact detection
+FORCE_MIN_N = 50.0  # contact threshold: max(FORCE_MIN_N, FORCE_REL * 95th percentile of the trial's force)
+FORCE_REL = 0.05
+MIN_PHASE_S = 0.1  # contact / swing runs shorter than this are merged into their neighbours
+MAX_DT_S = 0.15  # a crossing counts only if its two samples are at most this far apart
+VALID_MARGIN_S = 0.3  # scoring stretches stop this far from an insole gap
+
+
+# ------------------------------------------------------------------ reference
+
+def _clean_runs(state: np.ndarray, t: np.ndarray, min_s: float) -> np.ndarray:
+    """Flip runs of state shorter than min_s (in time) to the surrounding state."""
+    s = state.copy()
+    for _ in range(3):
+        edges = np.flatnonzero(np.diff(s.astype(int))) + 1
+        starts, ends = np.r_[0, edges], np.r_[edges, len(s)]
+        changed = False
+        for a, b in zip(starts[1:-1], ends[1:-1]):  # inner runs only
+            if t[b - 1] - t[a] < min_s:
+                s[a:b] = s[a - 1]
+                changed = True
+        if not changed:
+            break
+    return s
+
+
+def insole_reference(trial: Path, sync: dict):
+    """Reference events [(type, side, time_s)] and insole-valid time ranges, on the Xsens clock."""
+    with h5py.File(trial / 'insoles.hdf5', 'r') as f:
+        q = f['insoles/insoles-data']
+        toa = q['toa_s'][:, 0].astype(float)
+        force = {s: q[f'total_force_{s}'][:, 0].astype(float) for s in SIDES}
+    ok = valid_rows(toa)
+    order = np.argsort(toa[ok], kind='stable')
+    t = insole_to_xsens(toa[ok][order], sync)
+    force = {s: v[ok][order] for s, v in force.items()}
+
+    dt = np.diff(t)
+    gap = dt > MAX_DT_S
+    # valid stretches: between gaps, shrunk by the margin
+    starts = np.r_[t[0], t[1:][gap]]
+    ends = np.r_[t[:-1][gap], t[-1]]
+    valid = [(a + VALID_MARGIN_S, b - VALID_MARGIN_S) for a, b in zip(starts, ends) if b - a > 2 * VALID_MARGIN_S + 1]
+
+    events = []
+    thresholds = {}
+    for side in SIDES:
+        F = force[side]
+        thr = max(FORCE_MIN_N, FORCE_REL * np.nanpercentile(F, 95))
+        thresholds[side] = thr
+        contact = _clean_runs(F > thr, t, MIN_PHASE_S)
+        for i in np.flatnonzero(np.diff(contact.astype(int))) + 1:
+            if t[i] - t[i - 1] > MAX_DT_S:
+                continue
+            f0, f1 = F[i - 1], F[i]
+            frac = 0.5 if f1 == f0 else np.clip((thr - f0) / (f1 - f0), 0, 1)
+            te = t[i - 1] + frac * (t[i] - t[i - 1])
+            events.append((IC if contact[i] else TC, side, float(te)))
+    return sorted(events, key=lambda e: e[2]), valid, thresholds
+
+
+# ------------------------------------------------------------------ TVS detection
+
+def tvs_detect(trial: Path, model_path: str):
+    from pysioviz.gait_methods import tvs_tcn_core as T
+    t, imu = load_xsens_foot(trial / 'mvn-analyze.hdf5', clean=True)
+    cols = []
+    for side in SIDES:
+        acc, gyr = imu[side]
+        x = np.column_stack([acc, np.degrees(gyr)])
+        bad = ~(np.any(np.abs(acc) > 1e-9, 1) & np.any(np.abs(gyr) > 1e-9, 1) & np.all(np.isfinite(x), 1))
+        x[bad] = np.nan
+        cols.append(x)
+    x = np.hstack(cols)
+    order = np.argsort(t, kind='stable')
+    t, x = t[order], x[order]
+    keep = np.r_[True, np.diff(t) > 0]
+    t_grid, x_grid, fs = T.to_uniform_grid(t[keep], x[keep])
+    left, right, _ = T.align_both(x_grid[:, :6], x_grid[:, 6:], fs)
+    check = T.check_alignment(left, right)
+    model, _ = T.load_model(model_path)
+    ev, _, _ = T.detect_events(model, left, right, fs, t0=float(t_grid[0]))
+    events = [(r.event_type, r.side, float(r.time_s)) for r in ev.itertuples()]
+    return events, check, fs
+
+
+# ------------------------------------------------------------------ activities
+
+def activities(annotation_file: Path):
+    with h5py.File(annotation_file, 'r') as f:
+        a = f['annotations'][:]
+    out = []
+    for r in a:
+        label = r['label'].decode() if isinstance(r['label'], bytes) else str(r['label'])
+        out.append((label, float(r['task_start_start']), float(r['task_end_end'])))
+    return out
+
+
+def intersect(ranges_a, ranges_b):
+    out = []
+    for a0, a1 in ranges_a:
+        for b0, b1 in ranges_b:
+            lo, hi = max(a0, b0), min(a1, b1)
+            if hi > lo:
+                out.append((lo, hi))
+    return merge_ranges(out) if out else []
+
+
+# ------------------------------------------------------------------ main
+
+def summarise(rows_stats):
+    """Pool MatchStats lists: {(event_type, 'both'): dict}"""
+    pooled = {}
+    for stats in rows_stats:
+        for s in stats:
+            if s.side != 'both':
+                continue
+            p = pooled.setdefault(s.event_type, {'ref': 0, 'det': 0, 'tp': 0, 'fp': 0, 'fn': 0, 'err': []})
+            p['ref'] += s.n_reference
+            p['det'] += s.n_detected
+            p['tp'] += s.tp
+            p['fp'] += s.fp
+            p['fn'] += s.fn
+            p['err'].extend(list(s.errors_s))
+    return pooled
+
+
+def metrics(p):
+    prec = p['tp'] / (p['tp'] + p['fp']) if p['tp'] + p['fp'] else np.nan
+    rec = p['tp'] / (p['tp'] + p['fn']) if p['tp'] + p['fn'] else np.nan
+    f1 = 2 * prec * rec / (prec + rec) if prec + rec else np.nan
+    e = np.asarray(p['err']) * 1000
+    return {'n_ref': p['ref'], 'n_det': p['det'], 'tp': p['tp'], 'fp': p['fp'], 'fn': p['fn'],
+            'precision': round(prec, 3), 'recall': round(rec, 3), 'f1': round(f1, 3),
+            'bias_ms': round(float(e.mean()), 1) if len(e) else '', 'sd_ms': round(float(e.std()), 1) if len(e) else '',
+            'mae_ms': round(float(np.abs(e).mean()), 1) if len(e) else ''}
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument('root', type=Path)
+    ap.add_argument('out', type=Path)
+    ap.add_argument('--tolerance-ms', type=float, default=250.0)
+    ap.add_argument('--model', default=str(HERE.parent / 'models' / 'INDIP TCN' / 'final_model_aligned.pt'))
+    args = ap.parse_args()
+    tol = args.tolerance_ms / 1000.0
+    (args.out / 'events').mkdir(parents=True, exist_ok=True)
+
+    amap = json.loads((args.root / 'annotation_trial_map.json').read_text())
+    by_label = {}  # label -> list of stats lists
+    trial_rows = []
+    for ann, trials in sorted(amap.items()):
+        if len(trials) != 1:
+            continue
+        trial = args.root / trials[0]
+        name = trials[0].replace('raw/', '').replace('/', '_')
+        sync = json.loads((trial / 'insoles_sync.json').read_text())
+        if sync.get('status') != 'ok':
+            print(f'{name}: skipped, insole sync {sync.get("status")}')
+            continue
+        ref, valid, thr = insole_reference(trial, sync)
+        det, check, fs = tvs_detect(trial, args.model)
+        for kind, evs in (('reference', ref), ('tvs', det)):
+            with open(args.out / 'events' / f'{name}_{kind}.csv', 'w', newline='') as f:
+                w = csv.writer(f)
+                w.writerow(['event_type', 'side', 'time_s'])
+                w.writerows((e, s, f'{t:.4f}') for e, s, t in evs)
+        acts = activities(args.root / ann)
+        align_ok = all(check[s]['stance_acc_median'][2] > 8.5 and int(np.argmax(check[s]['gyr_std_xyz'])) == 1
+                       for s in SIDES)
+        print(f'{name}: {len(ref)} insole events, {len(det)} TVS events, Xsens {fs:.1f} Hz, '
+              f'alignment {"ok" if align_ok else "CHECK " + str(check)}, force thresholds '
+              f'{thr["left"]:.0f}/{thr["right"]:.0f} N, valid insole time '
+              f'{sum(b - a for a, b in valid) / 60:.1f} min', flush=True)
+        labels = sorted({a[0] for a in acts})
+        for label in labels:
+            rng = intersect(merge_ranges([(a0, a1) for l, a0, a1 in acts if l == label]), valid)
+            if not rng:
+                continue
+            stats = compare_events(ref, det, tol, rng)
+            by_label.setdefault(label, []).append(stats)
+            for et, p in summarise([stats]).items():
+                trial_rows.append({'trial': name, 'activity': label, 'tvs_match': TVS_MATCH.get(label, '?'),
+                                   'event': et, 'scored_s': round(sum(b - a for a, b in rng), 1), **metrics(p)})
+
+    header = ['group', 'activity', 'tvs_match', 'event', 'n_ref', 'n_det', 'tp', 'fp', 'fn', 'precision', 'recall',
+              'f1', 'bias_ms', 'sd_ms', 'mae_ms']
+    rows = []
+    groups = {'TVS-matched activities': [l for l in by_label if TVS_MATCH.get(l) == 'TVS'],
+              'Partly matched': [l for l in by_label if TVS_MATCH.get(l) == 'partly'],
+              'Not in TVS': [l for l in by_label if TVS_MATCH.get(l) == 'not in TVS']}
+    for gname, labels in groups.items():
+        pooled = summarise([s for l in labels for s in by_label[l]])
+        for et in ('all', IC, TC):
+            if et in pooled:
+                rows.append({'group': gname, 'activity': 'pooled', 'tvs_match': '', 'event': et, **metrics(pooled[et])})
+        for l in sorted(labels, key=lambda l: list(TVS_MATCH).index(l) if l in TVS_MATCH else 99):
+            pooled = summarise(by_label[l])
+            for et in (IC, TC):
+                if et in pooled:
+                    rows.append({'group': gname, 'activity': l, 'tvs_match': TVS_MATCH.get(l, '?'), 'event': et,
+                                 **metrics(pooled[et])})
+    with open(args.out / 'aidwear_tvs_by_activity.csv', 'w', newline='') as f:
+        w = csv.DictWriter(f, fieldnames=header)
+        w.writeheader()
+        w.writerows(rows)
+    with open(args.out / 'aidwear_tvs_by_trial.csv', 'w', newline='') as f:
+        w = csv.DictWriter(f, fieldnames=list(trial_rows[0].keys()))
+        w.writeheader()
+        w.writerows(trial_rows)
+    print()
+    print(f'{"activity":24s} {"event":17s} {"ref":>5s} {"det":>5s} {"P":>6s} {"R":>6s} {"F1":>6s} {"bias":>6s} {"MAE":>6s}')
+    for r in rows:
+        name = r['group'] if r['activity'] == 'pooled' else '  ' + r['activity']
+        print(f'{name[:24]:24s} {r["event"]:17s} {r["n_ref"]:5d} {r["n_det"]:5d} {r["precision"]:6.3f} '
+              f'{r["recall"]:6.3f} {r["f1"]:6.3f} {str(r["bias_ms"]):>6s} {str(r["mae_ms"]):>6s}')
+
+
+if __name__ == '__main__':
+    sys.exit(main())

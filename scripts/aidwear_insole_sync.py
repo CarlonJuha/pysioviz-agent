@@ -8,7 +8,8 @@ per trial,
     xsens_time = insole_toa_s + offset_s + drift_s_per_s * (insole_toa_s - t_ref)
 
 by cross-correlating the gyroscope magnitude (independent of how each sensor is mounted) of each insole with
-the Xsens foot tracker of the same foot in sliding windows, then fitting a line through the per-window lags of
+the Xsens foot tracker of the same foot in sliding windows (Xsens on its de-jittered host clock, see
+xsens_clean_time), then fitting a line through the per-window lags of
 both feet with outlier rejection.
 
 Output per trial: <trial>/insoles_sync.json (fit, quality numbers, per-window lags), and a summary CSV over all
@@ -42,20 +43,66 @@ XSENS_TRACKERS = ['Pelvis', 'T8', 'Head', 'Right Shoulder', 'Right Upper Arm', '
                   'Right Foot', 'Left Upper Leg', 'Left Lower Leg', 'Left Foot']
 
 
-def load_xsens(path: Path):
+def xsens_clean_time(arrival: np.ndarray, counter: np.ndarray, min_segment: int = 600):
+    """De-jittered Xsens sample times on the host clock.
+
+    Arrival times jitter by 10-20 ms (with late spikes) and MVN's own clock is unreliable in some AidWear files,
+    but the sample counter is regular. The counter restarts when MVN is restarted, so per run of increasing
+    counter values the arrival time is fitted as a + b * counter (robust; this keeps a linear latency drift).
+    Returns (time, keep): keep drops repeated counter values. Short runs keep their arrival times."""
+    arrival = np.asarray(arrival, float)
+    counter = np.asarray(counter, float)
+    keep = np.r_[True, np.diff(counter) != 0]
+    t = arrival.copy()
+    breaks = np.flatnonzero(np.diff(counter) < 0) + 1
+    for lo, hi in zip(np.r_[0, breaks], np.r_[breaks, len(counter)]):
+        idx = np.arange(lo, hi)[keep[lo:hi]]
+        if len(idx) < min_segment:
+            continue
+        c, a = counter[idx], arrival[idx]
+        p = np.polyfit(c, a, 1)
+        for _ in range(5):  # trim late arrivals and other outliers
+            r = a - np.polyval(p, c)
+            s = 1.4826 * np.median(np.abs(r - np.median(r))) + 1e-4
+            m = np.abs(r - np.median(r)) < 3 * s
+            p = np.polyfit(c[m], a[m], 1)
+        # median line: the cross-correlation sync also sees the typical (median) latency
+        t[lo:hi] = np.polyval(p, counter[lo:hi]) + np.median(a[m] - np.polyval(p, c[m]))
+    return t, keep
+
+
+def xsens_heads(g):
+    if 'Data headings' in g['gyroscope'].attrs:
+        return [h.strip(" '") for h in g['gyroscope'].attrs['Data headings'].strip('[]').split(',')]
+    return XSENS_TRACKERS  # some files have no labels; the 17 trackers are always in this order
+
+
+def load_xsens_foot(path: Path, clean: bool = True):
+    """Foot tracker time (s, host clock) and raw IMU per side: acc m/s^2 with gravity, gyr rad/s.
+    clean: de-jittered time from the sample counter (xsens_clean_time) instead of raw arrival times."""
     with h5py.File(path, 'r') as f:
         g = f['mvn-analyze/xsens-motion-trackers']
-        t = g['process_time_s'][:, 0].astype(float)
-        if 'Data headings' in g['gyroscope'].attrs:
-            heads = [h.strip(" '") for h in g['gyroscope'].attrs['Data headings'].strip('[]').split(',')]
-        else:  # some files have no labels; the 17 trackers are always in this order
-            heads = XSENS_TRACKERS
-        n = min(len(t), len(g['gyroscope']))  # one file has more gyro rows than timestamps
-        t = t[:n]
-        gyro = {side: g['gyroscope'][:n, heads.index(f'{side.title()} Foot'), :].astype(float)
-                for side in ('left', 'right')}
+        heads = xsens_heads(g)
+        n = min(len(g['process_time_s']), len(g['gyroscope']), len(g['counter']))  # one file has extra rows
+        t = g['process_time_s'][:n, 0].astype(float)
+        counter = g['counter'][:n, 0]
+        imu = {}
+        for side in ('left', 'right'):
+            i = heads.index(f'{side.title()} Foot')
+            imu[side] = (g['acceleration'][:n, i, :].astype(float), g['gyroscope'][:n, i, :].astype(float))
     ok = valid_rows(t)
-    return t[ok], {k: v[ok] for k, v in gyro.items()}  # rad/s
+    t, counter = t[ok], counter[ok]
+    imu = {k: (a[ok], w[ok]) for k, (a, w) in imu.items()}
+    if clean:
+        t, keep = xsens_clean_time(t, counter)
+        t = t[keep]
+        imu = {k: (a[keep], w[keep]) for k, (a, w) in imu.items()}
+    return t, imu
+
+
+def load_xsens(path: Path):
+    t, imu = load_xsens_foot(path)
+    return t, {k: w for k, (_, w) in imu.items()}  # rad/s
 
 
 def load_insoles(path: Path):
