@@ -67,7 +67,9 @@ def detect_session(data: XsensGaitData, model_path: str):
     toa = np.asarray(data.toa_s, dtype=np.float64)
     x = np.hstack([foot_imu_raw(data, 'left'), foot_imu_raw(data, 'right')])
     ok = np.isfinite(toa)
-    t_grid, x_grid, fs = T.to_uniform_grid(toa[ok], x[ok])
+    # Straight onto the model's 60 Hz grid. With the estimated rate (e.g. 59.996 Hz) the package's resampling
+    # rounds the ratio to 1/1 and then labels the samples as 60 Hz, so event times drift over the session.
+    t_grid, x_grid, fs = T.to_uniform_grid(toa[ok], x[ok], fs=float(T.FS_MODEL))
     left, right, info = T.align_both(x_grid[:, :6], x_grid[:, 6:], fs)
     check = T.check_alignment(left, right)
     model, _ = T.load_model(model_path)

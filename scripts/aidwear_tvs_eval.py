@@ -128,7 +128,9 @@ def tvs_detect(trial: Path, model_path: str):
     order = np.argsort(t, kind='stable')
     t, x = t[order], x[order]
     keep = np.r_[True, np.diff(t) > 0]
-    t_grid, x_grid, fs = T.to_uniform_grid(t[keep], x[keep])
+    # Straight onto the model's 60 Hz grid. With the estimated rate (e.g. 59.996 Hz) the package's resampling
+    # rounds the ratio to 1/1 and then labels the samples as 60 Hz, so event times drift (up to ~25 ms/min).
+    t_grid, x_grid, fs = T.to_uniform_grid(t[keep], x[keep], fs=float(T.FS_MODEL))
     left, right, _ = T.align_both(x_grid[:, :6], x_grid[:, 6:], fs)
     check = T.check_alignment(left, right)
     model, _ = T.load_model(model_path)
