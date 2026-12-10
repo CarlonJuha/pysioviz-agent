@@ -79,7 +79,6 @@ def plot_window(path, title, t0, t1, ti, force, thr, ref, det, labels, scored, p
     heights = [3 if k == 'force' else 1.6 for k, _ in rows]
     fig, axes = plt.subplots(len(rows), 1, sharex=True, figsize=(11, 1.25 * sum(heights) + 1.0),
                              gridspec_kw={'height_ratios': heights, 'hspace': 0.12})
-    miss = {(e, s, round(t, 4)) for e, s, t in labels['miss']}
     extra = {(e, s, round(t, 4)) for e, s, t in labels['extra']}
     in_win = lambda t: t0 <= t <= t1  # noqa: E731
     for ax, (kind, sd) in zip(axes, rows):
