@@ -94,9 +94,14 @@ def compare_events(
     tolerance_s: float = 0.1,
     ranges: Optional[Sequence[TimeRange]] = None,
 ) -> List[MatchStats]:
-    """Stats per (event type, side), per event type for both sides, and overall."""
+    """Stats per (event type, side), per event type for both sides, and overall.
+
+    With ranges, reference events inside the ranges are scored. They may match detections up to the tolerance
+    outside a range (a reference event just inside a range edge is otherwise missed when its detection lands just
+    outside), and only unmatched detections inside the ranges count as false positives."""
     ref = [e for e in reference if in_ranges(e[2], ranges)]
-    det = [e for e in detected if in_ranges(e[2], ranges)]
+    widened = None if ranges is None else [(lo - tolerance_s, hi + tolerance_s) for lo, hi in ranges]
+    det = [e for e in detected if in_ranges(e[2], widened)]
 
     per_group = {}
     for event_type in (TERMINAL_CONTACT, INITIAL_CONTACT):
@@ -104,8 +109,10 @@ def compare_events(
             r = [t for et, sd, t in ref if et == event_type and sd == side]
             d = [t for et, sd, t in det if et == event_type and sd == side]
             m = match_times(r, d, tolerance_s)
+            matched = {j for _, j, _ in m}
+            fp = sum(1 for j, t in enumerate(d) if j not in matched and in_ranges(t, ranges))
             per_group[(event_type, side)] = MatchStats(
-                event_type, side, len(r), len(d), len(m), len(d) - len(m), len(r) - len(m),
+                event_type, side, len(r), len(m) + fp, len(m), fp, len(r) - len(m),
                 np.array([err for _, _, err in m]),
             )
 
