@@ -24,6 +24,7 @@ import os
 from pathlib import Path
 import sys
 import types
+from typing import Dict, List, Optional
 
 import h5py
 import numpy as np
@@ -51,8 +52,15 @@ TVS_MATCH = {
     'Bench': 'not in TVS', 'Ladder': 'not in TVS',
 }
 
-# Insole contact detection
-FORCE_MIN_N = 50.0  # contact threshold: max(FORCE_MIN_N, FORCE_REL * 95th percentile of the trial's force)
+# Insole contact detection. Threshold modes:
+#   'bw5'       5% of body weight (body weight from the insoles: both feet's force during quiet standing, per subject)
+#   'bw5-floor' as bw5, but at least SWING_MARGIN_N above the foot's own reading in swing (some insoles do not
+#               read zero when unloaded)
+#   'legacy'    max(FORCE_MIN_N, FORCE_REL * 95th percentile of the trial's force)
+THRESHOLD_MODE = 'bw5-floor'
+BW_FRACTION = 0.05
+SWING_MARGIN_N = 20.0
+FORCE_MIN_N = 50.0
 FORCE_REL = 0.05
 MIN_PHASE_S = 0.1  # contact / swing runs shorter than this are merged into their neighbours
 MAX_DT_S = 0.15  # a crossing counts only if its two samples are at most this far apart
@@ -77,16 +85,46 @@ def _clean_runs(state: np.ndarray, t: np.ndarray, min_s: float) -> np.ndarray:
     return s
 
 
-def insole_reference(trial: Path, sync: dict):
-    """Reference events [(type, side, time_s)] and insole-valid time ranges, on the Xsens clock."""
+def load_insole_force(trial: Path):
+    """Insole arrival time (sorted), total force and gyro magnitude (deg/s) per side."""
     with h5py.File(trial / 'insoles.hdf5', 'r') as f:
         q = f['insoles/insoles-data']
         toa = q['toa_s'][:, 0].astype(float)
         force = {s: q[f'total_force_{s}'][:, 0].astype(float) for s in SIDES}
+        gyro = {s: np.linalg.norm(q[f'gyro_{s}'][:].astype(float), axis=1) for s in SIDES}
     ok = valid_rows(toa)
     order = np.argsort(toa[ok], kind='stable')
-    t = insole_to_xsens(toa[ok][order], sync)
-    force = {s: v[ok][order] for s, v in force.items()}
+    return toa[ok][order], {s: v[ok][order] for s, v in force.items()}, {s: v[ok][order] for s, v in gyro.items()}
+
+
+def quiet_standing_forces(trial: Path, win_s: float = 1.0) -> List[float]:
+    """Summed force of both insoles in 1 s windows of quiet standing: both feet loaded (> 100 N), both insole
+    gyros below 10 deg/s, and the sum steady (SD < 5% of its mean)."""
+    t, F, G = load_insole_force(trial)
+    tot = F['left'] + F['right']
+    still = (G['left'] < 10) & (G['right'] < 10) & (F['left'] > 100) & (F['right'] > 100)
+    out, i = [], 0
+    while i < len(t):
+        j = int(np.searchsorted(t, t[i] + win_s))
+        if j - i >= 30 and t[j - 1] - t[i] > 0.9 * win_s and still[i:j].all() \
+                and np.std(tot[i:j]) < 0.05 * np.mean(tot[i:j]):
+            out.append(float(np.mean(tot[i:j])))
+            i = j
+        else:
+            i += 1
+    return out
+
+
+def swing_floor(F: np.ndarray, G: np.ndarray) -> float:
+    """Typical force the insole reads while the foot rotates fast (swing): median force at gyro > 150 deg/s."""
+    m = G > 150
+    return float(np.median(F[m])) if m.sum() > 50 else 0.0
+
+
+def insole_reference(trial: Path, sync: dict, body_weight_n: Optional[float] = None):
+    """Reference events [(type, side, time_s)], insole-valid time ranges (Xsens clock) and the threshold per side."""
+    toa, force, gyro = load_insole_force(trial)
+    t = insole_to_xsens(toa, sync)
 
     dt = np.diff(t)
     gap = dt > MAX_DT_S
@@ -99,7 +137,12 @@ def insole_reference(trial: Path, sync: dict):
     thresholds = {}
     for side in SIDES:
         F = force[side]
-        thr = max(FORCE_MIN_N, FORCE_REL * np.nanpercentile(F, 95))
+        if THRESHOLD_MODE == 'legacy' or body_weight_n is None:
+            thr = max(FORCE_MIN_N, FORCE_REL * np.nanpercentile(F, 95))
+        else:
+            thr = BW_FRACTION * body_weight_n
+            if THRESHOLD_MODE == 'bw5-floor':
+                thr = max(thr, swing_floor(F, gyro[side]) + SWING_MARGIN_N)
         thresholds[side] = thr
         contact = _clean_runs(F > thr, t, MIN_PHASE_S)
         for i in np.flatnonzero(np.diff(contact.astype(int))) + 1:
@@ -197,11 +240,24 @@ def main():
     ap.add_argument('out', type=Path)
     ap.add_argument('--tolerance-ms', type=float, default=250.0)
     ap.add_argument('--model', default=str(HERE.parent / 'models' / 'INDIP TCN' / 'final_model_aligned.pt'))
+    ap.add_argument('--threshold', choices=('bw5', 'bw5-floor', 'legacy'), default=THRESHOLD_MODE,
+                    help='insole contact threshold (see THRESHOLD_MODE)')
+    ap.add_argument('--reuse-detections', type=Path, default=None,
+                    help='folder with <trial>_tvs.csv from an earlier run: skip running the model')
     args = ap.parse_args()
+    globals()['THRESHOLD_MODE'] = args.threshold
     tol = args.tolerance_ms / 1000.0
     (args.out / 'events').mkdir(parents=True, exist_ok=True)
 
     amap = json.loads((args.root / 'annotation_trial_map.json').read_text())
+    # Body weight per subject, pooled over that subject's trials (some trials have no quiet standing)
+    quiet: Dict[str, List[float]] = {}
+    for ann, trials in amap.items():
+        if len(trials) == 1:
+            quiet.setdefault(trials[0].split('/')[1], []).extend(quiet_standing_forces(args.root / trials[0]))
+    body_weight = {s: float(np.median(v)) for s, v in quiet.items() if len(v) >= 5}
+    print('body weight from insoles (N):', {s: f'{w:.0f} ({len(quiet[s])} windows)' for s, w in body_weight.items()})
+
     by_label = {}  # label -> list of stats lists
     trial_rows = []
     for ann, trials in sorted(amap.items()):
@@ -213,18 +269,25 @@ def main():
         if sync.get('status') != 'ok':
             print(f'{name}: skipped, insole sync {sync.get("status")}')
             continue
-        ref, valid, thr = insole_reference(trial, sync)
-        det, check, fs = tvs_detect(trial, args.model)
+        ref, valid, thr = insole_reference(trial, sync, body_weight.get(trials[0].split('/')[1]))
+        if args.reuse_detections is not None:
+            with open(args.reuse_detections / f'{name}_tvs.csv') as f:
+                det = [(r['event_type'], r['side'], float(r['time_s'])) for r in csv.DictReader(f)]
+            check, fs = None, float('nan')
+        else:
+            det, check, fs = tvs_detect(trial, args.model)
         for kind, evs in (('reference', ref), ('tvs', det)):
             with open(args.out / 'events' / f'{name}_{kind}.csv', 'w', newline='') as f:
                 w = csv.writer(f)
                 w.writerow(['event_type', 'side', 'time_s'])
                 w.writerows((e, s, f'{t:.4f}') for e, s, t in evs)
         acts = activities(args.root / ann)
-        align_ok = all(check[s]['stance_acc_median'][2] > 8.5 and int(np.argmax(check[s]['gyr_std_xyz'])) == 1
-                       for s in SIDES)
+        align = 'not rerun'
+        if check is not None:
+            align = 'ok' if all(check[s]['stance_acc_median'][2] > 8.5 and int(np.argmax(check[s]['gyr_std_xyz'])) == 1
+                                for s in SIDES) else 'CHECK ' + str(check)
         print(f'{name}: {len(ref)} insole events, {len(det)} TVS events, Xsens {fs:.1f} Hz, '
-              f'alignment {"ok" if align_ok else "CHECK " + str(check)}, force thresholds '
+              f'alignment {align}, force thresholds '
               f'{thr["left"]:.0f}/{thr["right"]:.0f} N, valid insole time '
               f'{sum(b - a for a, b in valid) / 60:.1f} min', flush=True)
         labels = sorted({a[0] for a in acts})
