@@ -96,11 +96,12 @@ def compare_events(
 ) -> List[MatchStats]:
     """Stats per (event type, side), per event type for both sides, and overall.
 
-    With ranges, reference events inside the ranges are scored. They may match detections up to the tolerance
-    outside a range (a reference event just inside a range edge is otherwise missed when its detection lands just
-    outside), and only unmatched detections inside the ranges count as false positives."""
-    ref = [e for e in reference if in_ranges(e[2], ranges)]
+    With ranges, matching runs on all events up to the tolerance beyond the range edges, so an event near an edge
+    pairs with its counterpart on the other side of the edge. Scored: reference events inside the ranges (matched =
+    true positive, unmatched = false negative) and unmatched detections inside the ranges (false positives). A
+    detection inside a range matched to a reference event just outside it counts as neither."""
     widened = None if ranges is None else [(lo - tolerance_s, hi + tolerance_s) for lo, hi in ranges]
+    ref = [e for e in reference if in_ranges(e[2], widened)]
     det = [e for e in detected if in_ranges(e[2], widened)]
 
     per_group = {}
@@ -110,10 +111,12 @@ def compare_events(
             d = [t for et, sd, t in det if et == event_type and sd == side]
             m = match_times(r, d, tolerance_s)
             matched = {j for _, j, _ in m}
+            tp = [x for x in m if in_ranges(r[x[0]], ranges)]
+            n_ref = sum(1 for t in r if in_ranges(t, ranges))
             fp = sum(1 for j, t in enumerate(d) if j not in matched and in_ranges(t, ranges))
             per_group[(event_type, side)] = MatchStats(
-                event_type, side, len(r), len(m) + fp, len(m), fp, len(r) - len(m),
-                np.array([err for _, _, err in m]),
+                event_type, side, n_ref, len(tp) + fp, len(tp), fp, n_ref - len(tp),
+                np.array([err for _, _, err in tp]),
             )
 
     def combine(groups: List[MatchStats], event_type: str, side: str) -> MatchStats:
