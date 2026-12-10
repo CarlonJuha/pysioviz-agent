@@ -17,7 +17,6 @@ Usage:
 """
 
 import argparse
-import csv
 import json
 import pickle
 from pathlib import Path
@@ -50,11 +49,6 @@ plt.rcParams.update({
     'axes.spines.top': False, 'axes.spines.right': False, 'axes.grid': True, 'grid.color': GRID,
     'grid.linewidth': 0.6, 'axes.axisbelow': True, 'legend.frameon': False,
 })
-
-
-def read_events(path: Path):
-    with open(path) as f:
-        return [(r['event_type'], r['side'], float(r['time_s'])) for r in csv.DictReader(f)]
 
 
 def label_events(ref, det, ranges, tol):
@@ -159,6 +153,8 @@ def main():
     ap.add_argument('eval_out', type=Path)
     ap.add_argument('--probs', type=Path, default=None)
     ap.add_argument('--tolerance-ms', type=float, default=250.0)
+    ap.add_argument('--alternation', choices=('maxprob', 'none'), default='maxprob',
+                    help='as in aidwear_tvs_eval.py')
     ap.add_argument('--examples-per-activity', type=int, default=2)
     ap.add_argument('--max-error-windows', type=int, default=40, help='per trial')
     args = ap.parse_args()
@@ -186,7 +182,10 @@ def main():
         if sync.get('status') != 'ok':
             continue
         ref, valid, thr = E.insole_reference(trial, sync, body_weight.get(trials[0].split('/')[1]))
-        det = read_events(args.eval_out / 'events' / f'{name}_tvs.csv')
+        det = E.read_tvs_events(args.eval_out / 'events' / f'{name}_tvs.csv')
+        if args.alternation == 'maxprob':
+            det = E.alternate(det)
+        det = [(e, s, t) for e, s, t, _ in det]
         toa, force, _ = E.load_insole_force(trial)
         ti = insole_to_xsens(toa, sync)
         probs = None

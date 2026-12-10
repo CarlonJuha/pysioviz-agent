@@ -6,11 +6,13 @@ Per annotated trial:
   through the insole sync (scripts/aidwear_insole_sync.py, run first).
 - Detection: the TVS TCN package (pysioviz.gait_methods.tvs_tcn_core) on the whole session of raw Xsens foot
   tracker IMU, timed with the de-jittered Xsens clock (xsens_clean_time), as the package README requires.
+- Post-processing: per foot, of each run of same-type detections (no event of the other type in between) only the
+  most probable is kept (--alternation maxprob, the package's enforce_alternation; 'none' = peaks as validated).
 - Scoring: per activity label, inside the annotated activity intervals, restricted to stretches where the insole
   data has no gaps (so lost insole packets do not count as false detections). One-to-one matching per foot and
   event type within the tolerance (pysioviz.gait_methods.compare).
 
-Writes <out>/events/<trial>_{reference,tvs}.csv, <out>/aidwear_tvs_by_activity.csv (pooled) and
+Writes <out>/events/<trial>_{reference,tvs}.csv (tvs = all peaks with their probability, before alternation), <out>/aidwear_tvs_by_activity.csv (pooled) and
 <out>/aidwear_tvs_by_trial.csv.
 
 Usage:
@@ -196,8 +198,33 @@ def tvs_detect(trial: Path, model_path: str):
     check = T.check_alignment(left, right)
     model, _ = T.load_model(model_path)
     ev, _, _ = T.detect_events(model, left, right, fs, t0=float(t_grid[0]))
-    events = [(r.event_type, r.side, float(r.time_s)) for r in ev.itertuples()]
+    events = [(r.event_type, r.side, float(r.time_s), float(r.prob)) for r in ev.itertuples()]
     return events, check, fs
+
+
+ALTERNATION_MAX_GAP_S = 2.5
+
+
+def alternate(events, max_gap_s: float = ALTERNATION_MAX_GAP_S):
+    """Per foot, of each run of same-type events (no event of the other type between them, gaps <= max_gap_s) keep
+    only the most probable one; as tvs_tcn_core.enforce_alternation. events: [(type, side, time_s, prob)]."""
+    keep = []
+    for side in SIDES:
+        run = []
+        for e in sorted((e for e in events if e[1] == side), key=lambda e: e[2]):
+            if run and (e[0] != run[-1][0] or e[2] - run[-1][2] > max_gap_s):
+                keep.append(max(run, key=lambda x: x[3]))
+                run = []
+            run.append(e)
+        if run:
+            keep.append(max(run, key=lambda x: x[3]))
+    return sorted(keep, key=lambda e: e[2])
+
+
+def read_tvs_events(path: Path):
+    """[(type, side, time_s, prob)] from a <trial>_tvs.csv."""
+    with open(path) as f:
+        return [(r['event_type'], r['side'], float(r['time_s']), float(r['prob'])) for r in csv.DictReader(f)]
 
 
 # ------------------------------------------------------------------ activities
@@ -260,6 +287,8 @@ def main():
     ap.add_argument('--model', default=str(HERE.parent / 'models' / 'INDIP TCN' / 'final_model_aligned.pt'))
     ap.add_argument('--threshold', choices=('bw5', 'bw5-floor', 'legacy'), default=THRESHOLD_MODE,
                     help='insole contact threshold (see THRESHOLD_MODE)')
+    ap.add_argument('--alternation', choices=('maxprob', 'none'), default='maxprob',
+                    help='keep the most probable of repeated same-type detections per foot (default), or all peaks')
     ap.add_argument('--reuse-detections', type=Path, default=None,
                     help='folder with <trial>_tvs.csv from an earlier run: skip running the model')
     args = ap.parse_args()
@@ -289,22 +318,28 @@ def main():
             continue
         ref, valid, thr = insole_reference(trial, sync, body_weight.get(trials[0].split('/')[1]))
         if args.reuse_detections is not None:
-            with open(args.reuse_detections / f'{name}_tvs.csv') as f:
-                det = [(r['event_type'], r['side'], float(r['time_s'])) for r in csv.DictReader(f)]
+            det = read_tvs_events(args.reuse_detections / f'{name}_tvs.csv')
             check, fs = None, float('nan')
         else:
             det, check, fs = tvs_detect(trial, args.model)
-        for kind, evs in (('reference', ref), ('tvs', det)):
-            with open(args.out / 'events' / f'{name}_{kind}.csv', 'w', newline='') as f:
-                w = csv.writer(f)
-                w.writerow(['event_type', 'side', 'time_s'])
-                w.writerows((e, s, f'{t:.4f}') for e, s, t in evs)
+        with open(args.out / 'events' / f'{name}_reference.csv', 'w', newline='') as f:
+            w = csv.writer(f)
+            w.writerow(['event_type', 'side', 'time_s'])
+            w.writerows((e, s, f'{t:.4f}') for e, s, t in ref)
+        with open(args.out / 'events' / f'{name}_tvs.csv', 'w', newline='') as f:
+            w = csv.writer(f)
+            w.writerow(['event_type', 'side', 'time_s', 'prob'])
+            w.writerows((e, s, f'{t:.4f}', f'{p:.4f}') for e, s, t, p in det)
+        n_peaks = len(det)
+        if args.alternation == 'maxprob':
+            det = alternate(det)
+        det = [(e, s, t) for e, s, t, _ in det]
         acts = activities(args.root / ann)
         align = 'not rerun'
         if check is not None:
             align = 'ok' if all(check[s]['stance_acc_median'][2] > 8.5 and int(np.argmax(check[s]['gyr_std_xyz'])) == 1
                                 for s in SIDES) else 'CHECK ' + str(check)
-        print(f'{name}: {len(ref)} insole events, {len(det)} TVS events, Xsens {fs:.1f} Hz, '
+        print(f'{name}: {len(ref)} insole events, {len(det)} TVS events ({n_peaks} peaks), Xsens {fs:.1f} Hz, '
               f'alignment {align}, force thresholds '
               f'{np.median(thr["left"]):.0f}/{np.median(thr["right"]):.0f} N (median), valid insole time '
               f'{sum(b - a for a, b in valid) / 60:.1f} min', flush=True)
