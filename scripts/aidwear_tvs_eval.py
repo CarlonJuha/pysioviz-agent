@@ -55,11 +55,13 @@ TVS_MATCH = {
 # Insole contact detection. Threshold modes:
 #   'bw5'       5% of body weight (body weight from the insoles: both feet's force during quiet standing, per subject)
 #   'bw5-floor' as bw5, but at least SWING_MARGIN_N above the foot's own reading in swing (some insoles do not
-#               read zero when unloaded)
+#               read zero when unloaded, and that reading wanders within a trial: local floor over FLOOR_WIN_S)
 #   'legacy'    max(FORCE_MIN_N, FORCE_REL * 95th percentile of the trial's force)
 THRESHOLD_MODE = 'bw5-floor'
 BW_FRACTION = 0.05
 SWING_MARGIN_N = 20.0
+FLOOR_WIN_S = 60.0
+FLOOR_STEP_S = 10.0
 FORCE_MIN_N = 50.0
 FORCE_REL = 0.05
 MIN_PHASE_S = 0.1  # contact / swing runs shorter than this are merged into their neighbours
@@ -121,8 +123,23 @@ def swing_floor(F: np.ndarray, G: np.ndarray) -> float:
     return float(np.median(F[m])) if m.sum() > 50 else 0.0
 
 
+def local_swing_floor(t: np.ndarray, F: np.ndarray, G: np.ndarray) -> np.ndarray:
+    """Swing floor per sample: swing_floor in FLOOR_WIN_S windows (step FLOOR_STEP_S), interpolated; the whole
+    trial's value where a window has too little swing."""
+    centres, values = [], []
+    for c in np.arange(t[0], t[-1] + FLOOR_STEP_S, FLOOR_STEP_S):
+        m = (t >= c - FLOOR_WIN_S / 2) & (t < c + FLOOR_WIN_S / 2) & (G > 150)
+        if m.sum() > 50:
+            centres.append(c)
+            values.append(float(np.median(F[m])))
+    if not centres:
+        return np.full(len(t), swing_floor(F, G))
+    return np.interp(t, centres, values)
+
+
 def insole_reference(trial: Path, sync: dict, body_weight_n: Optional[float] = None):
-    """Reference events [(type, side, time_s)], insole-valid time ranges (Xsens clock) and the threshold per side."""
+    """Reference events [(type, side, time_s)], insole-valid time ranges (Xsens clock) and the threshold per side
+    (per sample, an array on the insole samples, for 'bw5-floor')."""
     toa, force, gyro = load_insole_force(trial)
     t = insole_to_xsens(toa, sync)
 
@@ -142,14 +159,15 @@ def insole_reference(trial: Path, sync: dict, body_weight_n: Optional[float] = N
         else:
             thr = BW_FRACTION * body_weight_n
             if THRESHOLD_MODE == 'bw5-floor':
-                thr = max(thr, swing_floor(F, gyro[side]) + SWING_MARGIN_N)
+                thr = np.maximum(thr, local_swing_floor(t, F, gyro[side]) + SWING_MARGIN_N)
         thresholds[side] = thr
         contact = _clean_runs(F > thr, t, MIN_PHASE_S)
         for i in np.flatnonzero(np.diff(contact.astype(int))) + 1:
             if t[i] - t[i - 1] > MAX_DT_S:
                 continue
             f0, f1 = F[i - 1], F[i]
-            frac = 0.5 if f1 == f0 else np.clip((thr - f0) / (f1 - f0), 0, 1)
+            th = float(np.broadcast_to(thr, F.shape)[i])
+            frac = 0.5 if f1 == f0 else np.clip((th - f0) / (f1 - f0), 0, 1)
             te = t[i - 1] + frac * (t[i] - t[i - 1])
             events.append((IC if contact[i] else TC, side, float(te)))
     return sorted(events, key=lambda e: e[2]), valid, thresholds
@@ -288,7 +306,7 @@ def main():
                                 for s in SIDES) else 'CHECK ' + str(check)
         print(f'{name}: {len(ref)} insole events, {len(det)} TVS events, Xsens {fs:.1f} Hz, '
               f'alignment {align}, force thresholds '
-              f'{thr["left"]:.0f}/{thr["right"]:.0f} N, valid insole time '
+              f'{np.median(thr["left"]):.0f}/{np.median(thr["right"]):.0f} N (median), valid insole time '
               f'{sum(b - a for a, b in valid) / 60:.1f} min', flush=True)
         labels = sorted({a[0] for a in acts})
         for label in labels:
