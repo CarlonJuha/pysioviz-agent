@@ -61,8 +61,14 @@ TVS_MATCH = {
 #               hysteresis: contact ends below the threshold and only starts again above threshold + HYSTERESIS_N
 #               (a swing reading that hovers around the threshold cannot flicker); events are timed at the
 #               threshold crossing itself
+#   'bw5-step'  per-step levels: stance phases from a Schmitt trigger that needs a clear load rise (off at the
+#               bw5-hyst threshold, on STEP_ON_FRACTION of body weight above it); each event is then timed where the
+#               force crosses max(5% of body weight, that swing's median force + STEP_MARGIN_N), so a swing reading
+#               above zero (some insoles read load in swing, at times as a plateau) moves the level with it. TC =
+#               first crossing after the stance, IC = last crossing before the next stance: swing noise cannot
+#               add events
 #   'legacy'    max(FORCE_MIN_N, FORCE_REL * 95th percentile of the trial's force)
-THRESHOLD_MODE = 'bw5-hyst'
+THRESHOLD_MODE = 'bw5-step'
 BW_FRACTION = 0.05
 SWING_MARGIN_N = 20.0
 FLOOR_WIN_S = 60.0
@@ -70,6 +76,9 @@ FLOOR_STEP_S = 10.0
 LOWPASS_HZ = 0.0  # off: smoothing the steep force rise shifts the IC crossing (~8 ms) without fewer flickers
 HYST_FLOOR_WIN_S = 10.0
 HYSTERESIS_N = 20.0
+STEP_ON_FRACTION = 0.15
+STEP_BASELINE_PCT = 50.0
+STEP_MARGIN_N = 20.0  # level above the swing baseline (at least 5% of body weight); 0 = baseline + 5% of body weight
 FORCE_MIN_N = 50.0
 FORCE_REL = 0.05
 MIN_PHASE_S = 0.1  # contact / swing runs shorter than this are merged into their neighbours
@@ -189,6 +198,63 @@ def hysteresis_events(t: np.ndarray, F: np.ndarray, thr_off: np.ndarray, thr_on:
     return events
 
 
+def _schmitt(t, F, thr_off, thr_on):
+    state = np.zeros(len(F), bool)
+    on = F[0] > thr_on[0]
+    for i in range(len(F)):
+        if on and F[i] < thr_off[i]:
+            on = False
+        elif not on and F[i] > thr_on[i]:
+            on = True
+        state[i] = on
+    return _clean_runs(state, t, MIN_PHASE_S)
+
+
+def step_events(t: np.ndarray, F: np.ndarray, thr_off: np.ndarray, thr_on: np.ndarray, bw5: float):
+    """bw5-step events [(type, time)] and the per-sample event level (for plots).
+
+    Stance = Schmitt trigger (thr_off / thr_on). Per swing (between two stances), level = the swing's baseline
+    (STEP_BASELINE_PCT percentile) + STEP_MARGIN_N (+ bw5 when 0), at least bw5. TC = first down-crossing of the
+    level after the stance's last sample above thr_on; IC = last up-crossing of the level before the next stance
+    starts."""
+    state = _schmitt(t, F, thr_off, thr_on)
+    edges = np.flatnonzero(np.diff(state.astype(int))) + 1
+    offs = edges[~state[edges]]
+    ons = edges[state[edges]]
+    level = np.full(len(F), np.nan)
+    events = []
+
+    def crossing(j, lv):
+        if j <= 0 or j >= len(F) or t[j] - t[j - 1] > MAX_DT_S:
+            return None
+        f0, f1 = F[j - 1], F[j]
+        frac = 0.5 if f1 == f0 else np.clip((lv - f0) / (f1 - f0), 0, 1)
+        return float(t[j - 1] + frac * (t[j] - t[j - 1]))
+
+    for a in offs:  # swing from a to the next stance start b
+        k = int(np.searchsorted(ons, a))
+        b = int(ons[k]) if k < len(ons) else len(F)
+        stance_start = int(ons[k - 1]) if k > 0 else 0
+        lv = max(bw5, float(np.percentile(F[a:b], STEP_BASELINE_PCT)) + (STEP_MARGIN_N or bw5))
+        level[a:b] = lv
+        # TC: first sample below lv after the stance's last sample above thr_on
+        hi = np.flatnonzero(F[stance_start:a] > thr_on[stance_start:a])
+        p = stance_start + (hi[-1] if len(hi) else 0)
+        below = np.flatnonzero(F[p:b] < lv)
+        tc = crossing(p + below[0], lv) if len(below) else None
+        ic = None
+        if b < len(F):  # IC: last up-crossing of lv before b
+            j = b
+            while j > a and F[j - 1] >= lv:
+                j -= 1
+            ic = crossing(j, lv) if F[j] >= lv else None
+        if tc is not None:
+            events.append((TC, tc))
+        if ic is not None and (tc is None or ic > tc):
+            events.append((IC, ic))
+    return events, level
+
+
 def insole_reference(trial: Path, sync: dict, body_weight_n: Optional[float] = None):
     """Reference events [(type, side, time_s)], insole-valid time ranges (Xsens clock) and the threshold per side
     (per sample, an array on the insole samples, for 'bw5-floor')."""
@@ -206,6 +272,14 @@ def insole_reference(trial: Path, sync: dict, body_weight_n: Optional[float] = N
     thresholds = {}
     for side in SIDES:
         F = force[side]
+        if THRESHOLD_MODE == 'bw5-step' and body_weight_n is not None:
+            bw5 = BW_FRACTION * body_weight_n
+            floor = local_swing_floor(t, F, gyro[side], HYST_FLOOR_WIN_S, HYST_FLOOR_WIN_S / 5)
+            thr_off = np.maximum(bw5, floor + SWING_MARGIN_N)
+            ev, level = step_events(t, F, thr_off, thr_off + STEP_ON_FRACTION * body_weight_n, bw5)
+            thresholds[side] = np.where(np.isfinite(level), level, thr_off)
+            events += [(et, side, te) for et, te in ev]
+            continue
         if THRESHOLD_MODE == 'bw5-hyst' and body_weight_n is not None:
             Ff = lowpass(t, F, LOWPASS_HZ) if LOWPASS_HZ else F
             floor = local_swing_floor(t, Ff, gyro[side], HYST_FLOOR_WIN_S, HYST_FLOOR_WIN_S / 5)
@@ -342,7 +416,7 @@ def main():
     ap.add_argument('out', type=Path)
     ap.add_argument('--tolerance-ms', type=float, default=250.0)
     ap.add_argument('--model', default=str(HERE.parent / 'models' / 'INDIP TCN' / 'final_model_aligned.pt'))
-    ap.add_argument('--threshold', choices=('bw5', 'bw5-floor', 'bw5-hyst', 'legacy'), default=THRESHOLD_MODE,
+    ap.add_argument('--threshold', choices=('bw5', 'bw5-floor', 'bw5-hyst', 'bw5-step', 'legacy'), default=THRESHOLD_MODE,
                     help='insole contact threshold (see THRESHOLD_MODE)')
     ap.add_argument('--alternation', choices=('maxprob', 'none'), default='maxprob',
                     help='keep the most probable of repeated same-type detections per foot (default), or all peaks')
