@@ -57,12 +57,19 @@ TVS_MATCH = {
 #   'bw5'       5% of body weight (body weight from the insoles: both feet's force during quiet standing, per subject)
 #   'bw5-floor' as bw5, but at least SWING_MARGIN_N above the foot's own reading in swing (some insoles do not
 #               read zero when unloaded, and that reading wanders within a trial: local floor over FLOOR_WIN_S)
+#   'bw5-hyst'  as bw5-floor (optionally on the low-passed force, LOWPASS_HZ), with the local floor over HYST_FLOOR_WIN_S and
+#               hysteresis: contact ends below the threshold and only starts again above threshold + HYSTERESIS_N
+#               (a swing reading that hovers around the threshold cannot flicker); events are timed at the
+#               threshold crossing itself
 #   'legacy'    max(FORCE_MIN_N, FORCE_REL * 95th percentile of the trial's force)
-THRESHOLD_MODE = 'bw5-floor'
+THRESHOLD_MODE = 'bw5-hyst'
 BW_FRACTION = 0.05
 SWING_MARGIN_N = 20.0
 FLOOR_WIN_S = 60.0
 FLOOR_STEP_S = 10.0
+LOWPASS_HZ = 0.0  # off: smoothing the steep force rise shifts the IC crossing (~8 ms) without fewer flickers
+HYST_FLOOR_WIN_S = 10.0
+HYSTERESIS_N = 20.0
 FORCE_MIN_N = 50.0
 FORCE_REL = 0.05
 MIN_PHASE_S = 0.1  # contact / swing runs shorter than this are merged into their neighbours
@@ -124,18 +131,62 @@ def swing_floor(F: np.ndarray, G: np.ndarray) -> float:
     return float(np.median(F[m])) if m.sum() > 50 else 0.0
 
 
-def local_swing_floor(t: np.ndarray, F: np.ndarray, G: np.ndarray) -> np.ndarray:
-    """Swing floor per sample: swing_floor in FLOOR_WIN_S windows (step FLOOR_STEP_S), interpolated; the whole
-    trial's value where a window has too little swing."""
+def local_swing_floor(t: np.ndarray, F: np.ndarray, G: np.ndarray, win_s: float = None,
+                      step_s: float = None) -> np.ndarray:
+    """Swing floor per sample: swing_floor in win_s windows (default FLOOR_WIN_S, step FLOOR_STEP_S), interpolated;
+    the whole trial's value where a window has too little swing."""
+    win_s = FLOOR_WIN_S if win_s is None else win_s
+    step_s = FLOOR_STEP_S if step_s is None else step_s
+    min_n = max(10, int(50 * win_s / FLOOR_WIN_S))
     centres, values = [], []
-    for c in np.arange(t[0], t[-1] + FLOOR_STEP_S, FLOOR_STEP_S):
-        m = (t >= c - FLOOR_WIN_S / 2) & (t < c + FLOOR_WIN_S / 2) & (G > 150)
-        if m.sum() > 50:
+    for c in np.arange(t[0], t[-1] + step_s, step_s):
+        m = (t >= c - win_s / 2) & (t < c + win_s / 2) & (G > 150)
+        if m.sum() > min_n:
             centres.append(c)
             values.append(float(np.median(F[m])))
     if not centres:
         return np.full(len(t), swing_floor(F, G))
     return np.interp(t, centres, values)
+
+
+def lowpass(t: np.ndarray, x: np.ndarray, cutoff_hz: float, fs: float = 100.0) -> np.ndarray:
+    """Zero-phase 2nd-order Butterworth low-pass of irregularly sampled x (via a uniform fs grid)."""
+    from scipy.signal import butter, filtfilt
+    tg = np.arange(t[0], t[-1], 1 / fs)
+    b, a = butter(2, cutoff_hz / (fs / 2))
+    return np.interp(t, tg, filtfilt(b, a, np.interp(tg, t, x)))
+
+
+def hysteresis_events(t: np.ndarray, F: np.ndarray, thr_off: np.ndarray, thr_on: np.ndarray):
+    """Contact = Schmitt trigger (ends at F < thr_off, starts at F > thr_on); contact / swing runs shorter than
+    MIN_PHASE_S are merged into their neighbours. Events [(type, time)] at the thr_off crossings: TC where the
+    contact ends, IC at the last up-crossing of thr_off before the contact starts."""
+    state = np.zeros(len(F), bool)
+    on = F[0] > thr_on[0]
+    for i in range(len(F)):
+        if on and F[i] < thr_off[i]:
+            on = False
+        elif not on and F[i] > thr_on[i]:
+            on = True
+        state[i] = on
+    state = _clean_runs(state, t, MIN_PHASE_S)
+    above = F > thr_off
+    events = []
+    for i in np.flatnonzero(np.diff(state.astype(int))) + 1:
+        if state[i]:  # contact starts: back to where the force rose through thr_off
+            j = i
+            while j > 0 and above[j - 1]:
+                j -= 1
+            if j == 0 or not above[j]:
+                continue
+        else:  # contact ends: first sample below thr_off
+            j = i
+        if t[j] - t[j - 1] > MAX_DT_S:
+            continue
+        f0, f1, th = F[j - 1], F[j], thr_off[j]
+        frac = 0.5 if f1 == f0 else np.clip((th - f0) / (f1 - f0), 0, 1)
+        events.append((IC if state[i] else TC, float(t[j - 1] + frac * (t[j] - t[j - 1]))))
+    return events
 
 
 def insole_reference(trial: Path, sync: dict, body_weight_n: Optional[float] = None):
@@ -155,6 +206,13 @@ def insole_reference(trial: Path, sync: dict, body_weight_n: Optional[float] = N
     thresholds = {}
     for side in SIDES:
         F = force[side]
+        if THRESHOLD_MODE == 'bw5-hyst' and body_weight_n is not None:
+            Ff = lowpass(t, F, LOWPASS_HZ) if LOWPASS_HZ else F
+            floor = local_swing_floor(t, Ff, gyro[side], HYST_FLOOR_WIN_S, HYST_FLOOR_WIN_S / 5)
+            thr = np.maximum(BW_FRACTION * body_weight_n, floor + SWING_MARGIN_N)
+            thresholds[side] = thr
+            events += [(et, side, te) for et, te in hysteresis_events(t, Ff, thr, thr + HYSTERESIS_N)]
+            continue
         if THRESHOLD_MODE == 'legacy' or body_weight_n is None:
             thr = max(FORCE_MIN_N, FORCE_REL * np.nanpercentile(F, 95))
         else:
@@ -284,7 +342,7 @@ def main():
     ap.add_argument('out', type=Path)
     ap.add_argument('--tolerance-ms', type=float, default=250.0)
     ap.add_argument('--model', default=str(HERE.parent / 'models' / 'INDIP TCN' / 'final_model_aligned.pt'))
-    ap.add_argument('--threshold', choices=('bw5', 'bw5-floor', 'legacy'), default=THRESHOLD_MODE,
+    ap.add_argument('--threshold', choices=('bw5', 'bw5-floor', 'bw5-hyst', 'legacy'), default=THRESHOLD_MODE,
                     help='insole contact threshold (see THRESHOLD_MODE)')
     ap.add_argument('--alternation', choices=('maxprob', 'none'), default='maxprob',
                     help='keep the most probable of repeated same-type detections per foot (default), or all peaks')
