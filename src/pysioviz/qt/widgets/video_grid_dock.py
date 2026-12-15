@@ -1004,6 +1004,9 @@ class CameraViewportWidget(QtWidgets.QFrame):
         top_layout.addWidget(self.expand_btn)
 
         layout.addWidget(self.top_bar)
+        # Double-clicking the title bar toggles expand too (a double-click on the video toggles the AOI box)
+        self.top_bar.installEventFilter(self)
+        self.top_bar.setToolTip('Double-click to expand or restore this camera')
 
         # Video Frame Canvas with Live Overlay Rendering
         self.canvas = VideoCanvasWidget(self)
@@ -1021,6 +1024,16 @@ class CameraViewportWidget(QtWidgets.QFrame):
             font-size: 10px;
             font-family: Consolas, monospace;
         """)
+
+    def eventFilter(self, obj: QtCore.QObject, event: QtCore.QEvent) -> bool:
+        if (
+            obj is self.top_bar
+            and event.type() == QtCore.QEvent.Type.MouseButtonDblClick
+            and event.button() == QtCore.Qt.MouseButton.LeftButton
+        ):
+            self.expand_toggled.emit(self.camera_id)
+            return True
+        return super().eventFilter(obj, event)
 
     def set_expanded(self, expanded: bool):
         """Update expand/collapse icon state on this camera viewport."""
