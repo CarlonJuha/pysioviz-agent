@@ -472,6 +472,11 @@ class GaitEventTimelineDock(QtWidgets.QDockWidget):
         self.playback_engine.playback_state_changed.connect(self._on_playback_state_changed)
         self.playback_engine.speed_changed.connect(self._on_speed_changed)
 
+    @property
+    def has_unsaved_changes(self) -> bool:
+        """Unsaved gait events, for the main window's exit confirmation."""
+        return self.unsaved_changes
+
     def sizeHint(self) -> QtCore.QSize:
         return QtCore.QSize(1200, 205)
 
