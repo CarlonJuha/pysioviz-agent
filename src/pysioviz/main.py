@@ -131,9 +131,18 @@ def main(argv: list[str] | None = None):
         'for the recording resolution. Higher is sharper but uses more CPU/GPU and memory. '
         'Overrides the PYSIOVIZ_VIDEO_HEIGHT environment variable.',
     )
+    parser.add_argument(
+        '--focus-video-height',
+        type=str,
+        default=None,
+        help='Height in pixels that an expanded camera is decoded at (default 1080), or "native". '
+        'Overrides the PYSIOVIZ_FOCUS_VIDEO_HEIGHT environment variable.',
+    )
     args = parser.parse_args(argv)
     if args.video_height is not None:
         os.environ['PYSIOVIZ_VIDEO_HEIGHT'] = args.video_height
+    if args.focus_video_height is not None:
+        os.environ['PYSIOVIZ_FOCUS_VIDEO_HEIGHT'] = args.focus_video_height
 
     # Native Qt PysiovizMainWindow Desktop App
     # Enable High DPI scaling

@@ -18,7 +18,7 @@ from pysioviz.qt.pipeline_overlays import (
     XSENS_BONES,
 )
 from pysioviz.qt.playback_engine import PlaybackEngine
-from pysioviz.qt.video_seeker import VideoSeekerWorker
+from pysioviz.qt.video_seeker import VideoSeekerWorker, height_is_higher, resolve_focus_video_height
 from pysioviz.utils.time_utils import format_relative_time
 
 
@@ -1110,6 +1110,8 @@ class VideoGridDock(QtWidgets.QDockWidget):
         )
 
         self._workers: Dict[str, VideoSeekerWorker] = {}
+        # Normal decode height of each camera, restored when it is no longer enlarged
+        self._base_heights: Dict[str, Optional[int]] = {}
         self._viewports: Dict[str, CameraViewportWidget] = {}
         self._containers: Dict[str, AspectRatioContainer] = {}
         self._camera_order: List[str] = []
@@ -1392,6 +1394,7 @@ class VideoGridDock(QtWidgets.QDockWidget):
         self._grid_stage.expanded_overlay.show()
         self._grid_stage.sync_overlay_geometry()
         viewport.canvas.update()
+        self._apply_focus_quality()
         return True
 
     def collapse_camera(self) -> bool:
@@ -1413,7 +1416,18 @@ class VideoGridDock(QtWidgets.QDockWidget):
             if orig_container is not None:
                 orig_container.set_child(viewport)
             viewport.canvas.update()
+        self._apply_focus_quality()
         return True
+
+    def _apply_focus_quality(self):
+        """Decode the expanded camera at the higher focus resolution, all others at their normal one."""
+        focus_height = resolve_focus_video_height()
+        for cam_id, worker in self._workers.items():
+            base_height = self._base_heights.setdefault(cam_id, worker.decode_height)
+            if cam_id == self._expanded_camera_id and height_is_higher(focus_height, base_height):
+                worker.set_decode_height(focus_height)
+            else:
+                worker.set_decode_height(base_height)
 
     def toggle_expand_camera(self, camera_id: str):
         """Toggle expanded full-grid view for the given camera."""
